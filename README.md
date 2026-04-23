@@ -4,16 +4,45 @@ A lightning-fast command-line tool for tracking your time in Moco and JIRA. Spen
 
 ## What is this?
 
-Synk is a simple Python script that asks you a series of questions in your terminal and uses your answers to create time entries in Moco and log work in JIRA simultaneously. It's designed to be efficient, smart, and easy to use.
+Synk is a Python-based, beautiful and clear command-line interface that asks you a series of questions in your terminal 
+and uses your answers to create time entries in Moco and log work in JIRA simultaneously. It's designed to be efficient, 
+smart, and straightforward to use.
 
-## Features
+## Highlights
 
-* **Interactive CLI**: A beautiful and clear command-line interface.
-* **Smart Project Fetching**: Automatically fetches and filters your active, assigned Moco projects and tasks.
+* **MOCO Integration**: Automatically fetches and filters your active, assigned MOCO projects and tasks.
 * **JIRA Integration**: Validates JIRA ticket numbers and adds worklogs automatically.
 * **Continuous Tracking**: The "last" command automatically uses the end time of your previous entry as the start time for the next.
+* **Smart Project Sorting**: Automatically sorts projects based on your recent tracking behavior.
 * **Configurable Default Task**: Set a default task (e.g., "CH: Main") to make your most common entries even faster.
+* **Task filtering**: Hide tasks that you don't want to track.
+* **Automatic rounding**: Rounds the time to the nearest Xx minutes (15 by default) to avoid unnecessary worklogs.
+* **Per-project duration rules**: Set a maximum duration for each project to avoid overtime.
 * **Looping**: Add multiple entries for a day without restarting the tool.
+* **Reminder**: Set a reminder to automatically remind you to log time, if you haven't done so in the last X minutes or hours.
+
+### Example: Overview of daily tracked time
+
+The following table shows the daily tracked time for the week of April 1, 2026.
+It will automatically update every time you add a new time-booking entry.
+The total time booked for the day is also shown at the bottom.
+
+🗓️ Entries for Wednesday, 2026-04-01:
+
+| Time            | Project   | Task     | Description                                     |
+| --------------- |-----------| -------- |-------------------------------------------------|
+| 09:00 - 09:15   | Project A | CH: Main | Daily                                           |
+| 09:15 - 09:30   | Project A | CH: Main | Feedback PRs                                    |
+| 09:30 - 10:00   | Project A | CH: Main | ACS / Versand Sondermailing                     |
+| 10:00 - 12:00   | Project A | CH: Main | JIRA-815 / PageFlow-Integration Header-Template |
+| 12:30 - 14:00   | Project A | CH: Main | JIRA-815 / PageFlow-Integration Header-Template |
+| 14:00 - 15:00   | Project A | CH: Main | Check PRs and Redeploy QA                       |
+| 15:00 - 15:30   | Project C | CH: Main | JIRA-10073 Implement Base logic                 |
+| 15:30 - 16:00   | Project D | CH: Main | Feedback Newsletter 04/2026                     |
+| 16:00 - 16:30   | Project C | CH: Main | JIRA-9801 fix input logic                       |
+| 16:30 - 16:45   | Project C | CH: Main | JIRA-9613 update pr and re-deploy to DEV        |
+
+Total time booked: **_07:15_** 
 
 ## Getting Started (Easy Method)
 
@@ -59,6 +88,9 @@ Alternatively, you can run the following in your terminal (inside the installati
 ```bash
 ./venv/bin/python track_time.py
 ```
+
+Or: press CMD+Spacebar and type `start-synk`.
+
 ---
 
 ## Manual Installation (Advanced)
