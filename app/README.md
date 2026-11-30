@@ -6,10 +6,12 @@ The app **reuses the original Synk code unchanged**. It imports `logic.py` (proj
 
 ## Features
 
-* **Day view**: your entries for the day, a timeline, the total booked, and any gaps. Click **Fill this gap** to put that gap's start and end into the form.
+* **Day view**: your entries for the day, a timeline, the total booked, the hours per project, and any gaps. Click **Fill this gap** to put that gap's start and end into the form.
+* **Project filter**: click a project in the day view's summary (or a project cell in the week view) to show only that project's entries and hours. The filter stays while you move between days; click **Show all** or press `Esc` to clear it.
+* **Project colors**: each project keeps the same color on every day and week, so you can see at a glance what you worked on. New projects get a color no other project uses (until there are more than 12 projects).
 * **Quick entry form**: the project and task you most likely want are preselected (★), the start time is prefilled from your last entry, and you can type the end as `1730`, `17:30` or `1.5` (hours). A live preview shows the rounded time, applies your duration rules and warns about overlaps. Press **⌘↵** to save.
 * **JIRA**: tickets are verified as you type (`PROJ-123`). **Recent** (or typing `?`) lists your in-progress and recently updated tickets across all instances.
-* **Week view**: all seven days at a glance. Click a day to open it.
+* **Week view**: one compact table of hours per project for each day and the whole week, with a **Booked** row per day (total plus a bar in project colors) to check that you booked enough hours. A weekday in the past with nothing booked is highlighted. Hover a cell to see its entries. Click a day to open it, or click a project cell to open that day showing only that project.
 * **Settings**: edit your Moco and JIRA credentials, defaults and duration rules in the app. Saved secrets are never shown again. Leave those fields blank to keep the current value.
 * **Built-in reminder**: replaces `watcher.py` while the app is open. You get a macOS notification when your last entry ended more than *N* minutes ago. Clicking the notification brings Synk to the front.
 

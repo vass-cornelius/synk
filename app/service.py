@@ -207,14 +207,59 @@ class AppState:
             return dict(self.data[section])
 
 
+class ProjectColors:
+    """Gives every project a fixed slot in the UI's color palette.
+
+    A project keeps its slot across days, weeks and app restarts (stored in
+    AppState). New projects take the least-used slot, so two projects only
+    share a color once there are more projects than palette colors.
+    """
+
+    PALETTE_SIZE = 12
+    SECTION = "project_colors"
+
+    def __init__(self, state: AppState):
+        self.state = state
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def key(entry: Dict[str, Any]) -> str:
+        pid = entry.get("project_id")
+        return str(pid) if pid is not None else f"name:{entry.get('project') or ''}"
+
+    def assign(self, entries: List[Dict[str, Any]]) -> None:
+        """Adds a `color` palette index to each entry, assigning new projects a slot."""
+        with self._lock:
+            known: Dict[str, int] = dict(self.state.data.get(self.SECTION, {}))
+            new: Dict[str, int] = {}
+            for entry in entries:
+                k = self.key(entry)
+                if k not in known:
+                    used = [0] * self.PALETTE_SIZE
+                    for idx in known.values():
+                        if isinstance(idx, int) and 0 <= idx < self.PALETTE_SIZE:
+                            used[idx] += 1
+                    slot = used.index(min(used))
+                    known[k] = new[k] = slot
+                entry["color"] = known[k]
+            if new:
+                try:
+                    self.state.update(self.SECTION, new)
+                except OSError:
+                    pass  # colors still work for this session
+
+
 # --- SERVICE ---------------------------------------------------------------
 
 class SynkService:
     SECRET_PLACEHOLDER_KEYS = ("MOCO_API_KEY",)
 
-    def __init__(self, env_path: Path = ENV_PATH, state_dir: Path = STATE_DIR):
+    def __init__(self, env_path: Path = ENV_PATH, state_dir: Path = STATE_DIR,
+                 app_state: Optional[AppState] = None):
         self.env_path = Path(env_path)
         self.state_dir = Path(state_dir)
+        self.app_state = app_state or AppState(self.state_dir / "settings.json")
+        self.colors = ProjectColors(self.app_state)
         self._lock = threading.RLock()
         self._loaded_env_keys: set = set()
         self.config: Optional[Dict[str, Any]] = None
@@ -308,6 +353,7 @@ class SynkService:
         activities = tracker.get_daily_entries(day)
         last = max(activities, key=lambda a: a.get("id", 0)) if activities else None
         entries = [format_activity(a) for a in activities]
+        self.colors.assign(entries)
         return {
             "date": day.isoformat(),
             "entries": entries,
@@ -329,6 +375,7 @@ class SynkService:
             current = (monday + timedelta(days=i)).isoformat()
             items = sorted(by_day.get(current, []), key=_activity_sort_key)
             entries = [format_activity(a) for a in items]
+            self.colors.assign(entries)
             days.append({
                 "date": current,
                 "entries": entries,
