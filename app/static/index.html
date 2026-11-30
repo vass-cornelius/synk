@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Synk</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="icon.svg" alt="" width="26" height="26">
+      <span>Synk</span>
+    </div>
+
+    <nav class="segmented" role="tablist" aria-label="Views">
+      <button type="button" class="seg active" data-view="day" role="tab">Day</button>
+      <button type="button" class="seg" data-view="week" role="tab">Week</button>
+      <button type="button" class="seg" data-view="settings" role="tab">Settings</button>
+    </nav>
+
+    <div class="datenav" id="datenav">
+      <button type="button" class="icon-btn" id="prev" title="Previous (←)" aria-label="Previous">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 4.5 7 10l5.5 5.5"/></svg>
+      </button>
+      <input type="date" id="date" aria-label="Date">
+      <button type="button" class="icon-btn" id="next" title="Next (→)" aria-label="Next">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7.5 4.5 13 10l-5.5 5.5"/></svg>
+      </button>
+      <button type="button" class="btn ghost small" id="today" title="Jump to today (T)">Today</button>
+    </div>
+
+    <div class="status">
+      <span class="pill hidden" id="reminder-pill"></span>
+      <button type="button" class="pill" id="conn-pill" title="Reconnect">
+        <span class="dot"></span><span class="label">Starting…</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="banner hidden" id="banner" role="status">
+    <span class="banner-text"></span>
+    <span class="banner-actions"></span>
+  </div>
+
+  <main>
+    <!-- DAY -->
+    <section class="view" id="view-day">
+      <div class="day-layout">
+        <div class="panel entries-panel">
+          <div class="panel-head">
+            <div>
+              <h1 id="day-title">Today</h1>
+              <p class="muted" id="day-sub"></p>
+            </div>
+            <div class="total">
+              <span class="muted">Booked</span>
+              <strong id="day-total">0:00</strong>
+            </div>
+          </div>
+          <div class="timeline" id="timeline" aria-hidden="true"></div>
+          <ol class="entries" id="entries"></ol>
+        </div>
+
+        <form class="panel form-panel" id="entry-form" autocomplete="off" novalidate>
+          <div class="form-head">
+            <h2>New entry</h2>
+            <span class="muted small" id="form-date"></span>
+          </div>
+
+          <div class="field">
+            <label for="f-project">Project</label>
+            <select id="f-project"></select>
+          </div>
+
+          <div class="field">
+            <label for="f-task">Task</label>
+            <select id="f-task"></select>
+          </div>
+
+          <div class="field" id="jira-field">
+            <label for="f-jira">JIRA ticket <span class="optional">optional</span></label>
+            <div class="input-row">
+              <input id="f-jira" placeholder="PROJ-123" spellcheck="false" autocapitalize="characters">
+              <button type="button" class="btn ghost" id="jira-recent-btn" aria-haspopup="listbox">Recent</button>
+            </div>
+            <div class="hint" id="jira-status"></div>
+            <div class="menu hidden" id="jira-menu" role="listbox"></div>
+          </div>
+
+          <div class="field">
+            <label for="f-comment">Comment</label>
+            <input id="f-comment" placeholder="What did you work on?">
+          </div>
+
+          <div class="time-row">
+            <div class="field">
+              <label for="f-start">Start</label>
+              <input id="f-start" placeholder="830" inputmode="numeric" spellcheck="false">
+              <button type="button" class="chip" id="use-last" hidden>after last</button>
+            </div>
+            <div class="arrow" aria-hidden="true">→</div>
+            <div class="field">
+              <label for="f-end">End or hours</label>
+              <input id="f-end" placeholder="1730 or 1.5" spellcheck="false">
+              <button type="button" class="chip" id="use-now">now</button>
+            </div>
+          </div>
+
+          <div class="preview" id="preview" aria-live="polite"></div>
+
+          <button type="submit" class="btn primary block" id="save-btn">
+            <span>Save entry</span><kbd>⌘↵</kbd>
+          </button>
+          <p class="muted small rules" id="rules-hint"></p>
+        </form>
+      </div>
+    </section>
+
+    <!-- WEEK -->
+    <section class="view hidden" id="view-week">
+      <div class="panel week-panel">
+        <div class="panel-head">
+          <div>
+            <h1 id="week-title">This week</h1>
+            <p class="muted" id="week-sub"></p>
+          </div>
+          <div class="total">
+            <span class="muted">Booked</span>
+            <strong id="week-total">0:00</strong>
+          </div>
+        </div>
+        <div class="week-grid" id="week-grid"></div>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="view hidden" id="view-settings">
+      <form class="settings" id="settings-form" autocomplete="off" novalidate>
+        <div class="panel">
+          <h2>Moco</h2>
+          <p class="muted small">Find your API key in Moco under Profile → Integrations.</p>
+          <div class="grid-2">
+            <div class="field">
+              <label for="s-moco-subdomain">Subdomain</label>
+              <div class="input-affix">
+                <input id="s-moco-subdomain" placeholder="your-company" spellcheck="false">
+                <span class="affix">.mocoapp.com</span>
+              </div>
+            </div>
+            <div class="field">
+              <label for="s-moco-key">API key</label>
+              <input id="s-moco-key" type="password" spellcheck="false">
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-row">
+            <div>
+              <h2>JIRA</h2>
+              <p class="muted small">Each instance logs work for the project keys you list. Tokens: id.atlassian.com → Security → API tokens.</p>
+            </div>
+            <button type="button" class="btn ghost" id="add-jira">Add instance</button>
+          </div>
+          <div id="jira-instances"></div>
+        </div>
+
+        <div class="panel">
+          <h2>Defaults</h2>
+          <div class="grid-2">
+            <div class="field">
+              <label for="s-default-task">Default task (regex)</label>
+              <input id="s-default-task" placeholder="^CH: Main" spellcheck="false">
+            </div>
+            <div class="field">
+              <label for="s-task-filter">Hide tasks matching (regex)</label>
+              <input id="s-task-filter" placeholder="^MK:" spellcheck="false">
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>Duration rules</h2>
+          <div class="grid-3">
+            <div class="field">
+              <label for="s-min">Minimum (minutes)</label>
+              <input id="s-min" inputmode="numeric" placeholder="none">
+            </div>
+            <div class="field">
+              <label for="s-max">Maximum (minutes)</label>
+              <input id="s-max" inputmode="numeric" placeholder="none">
+            </div>
+            <div class="field">
+              <label for="s-rounding">Round to (hours)</label>
+              <input id="s-rounding" inputmode="decimal" placeholder="0.25" list="rounding-options">
+              <datalist id="rounding-options">
+                <option value="0.25">15 minutes</option>
+                <option value="0.5">30 minutes</option>
+                <option value="0.1">6 minutes</option>
+              </datalist>
+            </div>
+          </div>
+          <div class="field">
+            <label for="s-rules">Per-project rules (JSON)</label>
+            <textarea id="s-rules" rows="3" spellcheck="false" placeholder='{"Customer / Project": {"min": 15, "max": 120}}'></textarea>
+          </div>
+        </div>
+
+        <div class="settings-actions">
+          <span class="muted small" id="settings-status"></span>
+          <button type="submit" class="btn primary" id="settings-save">Save &amp; reconnect</button>
+        </div>
+      </form>
+
+      <div class="panel settings reminder-panel">
+        <div class="panel-row">
+          <div>
+            <h2>Reminder</h2>
+            <p class="muted small">While Synk is open, it nudges you with a notification when your last entry ended a while ago.</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="r-enabled">
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+        <div class="panel-row">
+          <div class="field inline">
+            <label for="r-threshold">Remind after</label>
+            <input id="r-threshold" type="number" min="5" max="480" step="5"> <span class="muted">minutes without a new entry</span>
+          </div>
+          <button type="button" class="btn ghost" id="r-test">Send test notification</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <template id="jira-instance-tpl">
+    <div class="jira-instance">
+      <div class="grid-2">
+        <div class="field">
+          <label>Name</label>
+          <input data-k="name" placeholder="work" spellcheck="false">
+        </div>
+        <div class="field">
+          <label>Project keys</label>
+          <input data-k="keys" placeholder="SYN,DEVOPS" spellcheck="false">
+        </div>
+        <div class="field">
+          <label>Server URL</label>
+          <input data-k="server" placeholder="https://your-company.atlassian.net" spellcheck="false">
+        </div>
+        <div class="field">
+          <label>Login email</label>
+          <input data-k="email" type="email" spellcheck="false">
+        </div>
+        <div class="field">
+          <label>API token</label>
+          <input data-k="token" type="password" spellcheck="false">
+        </div>
+        <div class="field align-end">
+          <button type="button" class="btn ghost danger" data-remove>Remove instance</button>
+        </div>
+      </div>
+    </div>
+  </template>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

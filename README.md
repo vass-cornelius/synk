@@ -91,6 +91,17 @@ Alternatively, you can run the following in your terminal (inside the installati
 
 Or: press CMD+Spacebar and type `start-synk`.
 
+## Desktop App
+
+Prefer a window over the terminal? Synk also comes as a macOS app. It uses the same `.env` and the same logic as the command-line tool, and adds a day timeline, a week view, in-app settings and a built-in reminder.
+
+Build and install it from your Synk folder:
+```bash
+./app/build_macos_app.sh --install
+```
+
+Then press CMD+Spacebar and type `Synk`. Every colleague builds the app on their own Mac. See [app/README.md](app/README.md) for details, updating, and how to share Synk safely.
+
 ---
 
 ## Manual Installation (Advanced)
