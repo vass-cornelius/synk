@@ -35,7 +35,18 @@ def setup_virtual_environment():
 
     print("\nInstalling/updating required packages into the virtual environment...")
     pip_executable = _get_executable_path(venv_path, "pip")
-    
+
+    # Old pip versions (e.g. 21.x in venvs made from macOS's built-in Python 3.9)
+    # can pick broken source packages instead of prebuilt wheels. Not fatal if offline.
+    python_executable = _get_executable_path(venv_path, "python")
+    try:
+        subprocess.run(
+            [str(python_executable), '-m', 'pip', 'install', '--upgrade', 'pip'],
+            capture_output=True, text=True, check=True
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        print("⚠️ Could not upgrade pip (offline?). Continuing with the current version.")
+
     try:
         subprocess.run(
             [str(pip_executable), 'install', '-r', REQUIREMENTS_FILE],

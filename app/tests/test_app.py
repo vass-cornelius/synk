@@ -1,0 +1,286 @@
+"""Tests for the Synk desktop app layer (service + HTTP server). No network access."""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+APP_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(APP_DIR))
+
+from dotenv import dotenv_values  # noqa: E402
+
+import service as svc  # noqa: E402
+from logic import SynkError, TimeTracker  # noqa: E402
+from server import SynkServer  # noqa: E402
+
+
+PROJECT = {
+    "id": 1, "name": "Website", "active": True,
+    "customer": {"id": 10, "name": "ACME"},
+    "tasks": [
+        {"id": 100, "name": "CH: Main | ZT/1", "billable": True, "active": True},
+        {"id": 101, "name": "MK: Marketing", "billable": True, "active": True},
+        {"id": 102, "name": "Internal", "billable": False, "active": True},
+    ],
+}
+
+
+def make_tracker(**overrides):
+    config = {
+        "moco_session": MagicMock(), "moco_subdomain": "acme", "moco_user_id": 7,
+        "default_task_name": "^CH: Main", "task_filter_regex": "^MK:", "jira_instances": {},
+        "min_duration_minutes": 15, "max_duration_minutes": 180,
+        "duration_rounding_increment": 0.25, "project_duration_rules": {},
+    }
+    config.update(overrides)
+    return TimeTracker(config)
+
+
+@pytest.fixture
+def service(tmp_path):
+    s = svc.SynkService(env_path=tmp_path / ".env", state_dir=tmp_path / "state")
+    s.tracker = make_tracker()
+    s.config = s.tracker.config
+    return s
+
+
+# --- input helpers -------------------------------------------------------------
+
+@pytest.mark.parametrize("raw,expected", [("830", "08:30"), ("0830", "08:30"), ("8:30", "08:30"), ("17:05", "17:05")])
+def test_normalize_start(raw, expected):
+    assert svc.normalize_start(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["", "abc", "2561", "25:00"])
+def test_normalize_start_rejects(raw):
+    with pytest.raises(svc.ApiError):
+        svc.normalize_start(raw)
+
+
+@pytest.mark.parametrize("raw,expected", [("17:30", "1730"), ("1730", "1730"), ("1,5", "1.5"), ("2h", "2")])
+def test_normalize_end(raw, expected):
+    assert svc.normalize_end(raw) == expected
+
+
+def test_format_activity_parses_time_and_jira():
+    out = svc.format_activity({
+        "id": 5, "date": "2026-11-30", "hours": 0.5,
+        "description": "PROJ-12 Fix login (0900-0930)",
+        "project": {"id": 1, "name": "Website"}, "customer": {"name": "ACME"},
+        "task": {"name": "CH: Main | ZT/1"}, "billable": True,
+    })
+    assert out["start"] == "09:00" and out["end"] == "09:30"
+    assert out["description"] == "PROJ-12 Fix login"
+    assert out["jira_key"] == "PROJ-12"
+    assert out["task"] == "CH: Main"
+    assert out["customer"] == "ACME"
+
+
+# --- service -------------------------------------------------------------------
+
+def test_day_payload_and_last_end(service):
+    service.tracker.moco_session.get.return_value.json.return_value = [
+        {"id": 2, "date": "2026-11-30", "hours": 1.0, "description": "B (1000-1100)", "project": {"name": "P"}},
+        {"id": 1, "date": "2026-11-30", "hours": 0.25, "description": "A (0900-0915)", "project": {"name": "P"}},
+    ]
+    day = service.day(date(2026, 11, 30))
+    assert [e["start"] for e in day["entries"]] == ["09:00", "10:00"]
+    assert day["total_hours"] == 1.25
+    assert day["last_end"] == "11:00"
+
+
+def test_duration_applies_rounding_and_rules(service):
+    service._project_by_id[1] = PROJECT
+    r = service.duration("900", "10:08", project_id=1, day=date(2026, 11, 30), jira_key="proj-1", comment="Work")
+    assert r == {"start": "09:00", "end": "10:15", "hours": 1.25, "description": "PROJ-1 Work (0900-1015)"}
+    with pytest.raises(svc.ApiError, match="must not exceed"):
+        service.duration("900", "4", project_id=1, day=date(2026, 11, 30))
+
+
+def test_projects_payload_uses_original_sorting_and_defaults(service):
+    service.tracker.get_project_choices = MagicMock(return_value=([PROJECT], PROJECT))
+    service.tracker.get_last_activity = MagicMock(return_value=None)
+    out = service.projects(date(2026, 11, 30))
+    assert out["default_project_id"] == 1
+    tasks = out["projects"][0]["tasks"]
+    assert [t["name"] for t in tasks] == ["CH: Main", "(Internal)"]  # MK: filtered, non-billable last
+    assert out["projects"][0]["default_task_id"] == 100
+
+
+def test_save_entry_builds_original_entry_data(service):
+    service._project_by_id[1] = PROJECT
+    service.tracker.save_entry = MagicMock()
+    result = service.save_entry({"date": "2026-11-30", "project_id": 1, "task_id": 100,
+                                 "comment": "Daily", "start": "0900", "end": "0915"})
+    assert result["saved"] and result["start"] == "09:00" and result["end"] == "09:15"
+    day, entry = service.tracker.save_entry.call_args[0]
+    assert day == date(2026, 11, 30)
+    assert entry["selected_task"]["id"] == 100
+    assert entry["duration_hours"] == 0.25
+    assert entry["jira_id"] is None
+
+
+def test_save_entry_reports_partial_jira_failure(service):
+    service._project_by_id[1] = PROJECT
+    service.tracker.verify_jira_ticket = MagicMock(return_value=("issue", "PROJ-1", "client", "Summary"))
+    service.tracker.save_entry = MagicMock(side_effect=SynkError("Failed to add JIRA worklog: nope"))
+    result = service.save_entry({"date": "2026-11-30", "project_id": 1, "task_id": 100, "jira_key": "proj-1",
+                                 "start": "0900", "end": "1000"})
+    assert result["saved"] and not result["jira_logged"]
+    assert "JIRA worklog failed" in result["warning"]
+
+
+def test_save_entry_unknown_jira(service):
+    service._project_by_id[1] = PROJECT
+    service.tracker.verify_jira_ticket = MagicMock(return_value=None)
+    with pytest.raises(svc.ApiError, match="not found"):
+        service.save_entry({"date": "2026-11-30", "project_id": 1, "task_id": 100, "jira_key": "PROJ-9",
+                            "start": "0900", "end": "1000"})
+
+
+def test_not_connected_errors(tmp_path):
+    s = svc.SynkService(env_path=tmp_path / ".env", state_dir=tmp_path)
+    s.connect()
+    assert s.status()["connected"] is False
+    assert "Settings" in s.status()["error"]
+    with pytest.raises(svc.ApiError):
+        s.day(date.today())
+
+
+# --- .env editing ----------------------------------------------------------------
+
+ENV_SAMPLE = """# -- Moco --
+MOCO_SUBDOMAIN="acme"
+MOCO_API_KEY="secret-key"
+# old: MOCO_API_KEY="ancient"
+JIRA_INSTANCES="work"
+JIRA_WORK_SERVER="https://acme.atlassian.net"
+JIRA_WORK_USER_EMAIL="me@acme.test"
+JIRA_WORK_API_TOKEN="jira-secret"
+JIRA_WORK_PROJECT_KEYS="PROJ"
+DEBUG_BUDGET="1"
+"""
+
+
+def test_get_settings_masks_secrets(service):
+    service.env_path.write_text(ENV_SAMPLE)
+    s = service.get_settings()
+    assert s["moco_api_key_set"] is True
+    assert "secret-key" not in json.dumps(s) and "jira-secret" not in json.dumps(s)
+    assert s["jira"][0]["name"] == "work" and s["jira"][0]["token_set"] is True
+
+
+def test_save_settings_keeps_secrets_comments_and_unknown_keys(service, monkeypatch):
+    service.env_path.write_text(ENV_SAMPLE)
+    monkeypatch.setattr(service, "connect", lambda: {"connected": True})
+    rules = '{"ACME / Website": {"max": 60}}'
+    service.save_settings({
+        "moco_subdomain": "acme2", "moco_api_key": "",
+        "jira": [{"name": "work", "server": "https://acme.atlassian.net", "email": "me@acme.test",
+                  "token": "", "keys": "proj,ops"}],
+        "default_task_name": r"^CH:\s*Main", "task_filter_regex": "", "min_duration_minutes": "15",
+        "max_duration_minutes": "", "duration_rounding_increment": "0,25", "project_duration_rules": rules,
+    })
+    text = service.env_path.read_text()
+    assert '# old: MOCO_API_KEY="ancient"' in text
+    assert 'DEBUG_BUDGET="1"' in text
+    values = dotenv_values(service.env_path)
+    assert values["MOCO_SUBDOMAIN"] == "acme2"
+    assert values["MOCO_API_KEY"] == "secret-key"
+    assert values["JIRA_WORK_API_TOKEN"] == "jira-secret"
+    assert values["JIRA_WORK_PROJECT_KEYS"] == "PROJ,OPS"
+    assert values["DEFAULT_TASK_NAME"] == r"^CH:\s*Main"
+    assert values["DURATION_ROUNDING_INCREMENT"] == "0.25"
+    assert json.loads(values["PROJECT_DURATION_RULES"]) == json.loads(rules)
+    assert (service.state_dir / "env.backup").read_text() == ENV_SAMPLE
+    assert oct(os.stat(service.env_path).st_mode & 0o777) == "0o600"
+
+
+@pytest.mark.parametrize("patch,message", [
+    ({"moco_subdomain": ""}, "subdomain"),
+    ({"default_task_name": "(["}, "valid regex"),
+    ({"min_duration_minutes": "abc"}, "whole number"),
+    ({"project_duration_rules": "[1]"}, "JSON object"),
+    ({"jira": [{"name": "new", "server": "https://x", "email": "a@b", "token": "", "keys": "X"}]}, "API token"),
+])
+def test_save_settings_validation(service, patch, message):
+    service.env_path.write_text(ENV_SAMPLE)
+    data = {"moco_subdomain": "acme", "moco_api_key": "", "jira": []}
+    data.update(patch)
+    with pytest.raises(svc.ApiError, match=message):
+        service.save_settings(data)
+
+
+# --- reminder ------------------------------------------------------------------
+
+def test_reminder_notifies_once_per_threshold(service, tmp_path):
+    notify = MagicMock()
+    reminder = svc.Reminder(service, svc.AppState(tmp_path / "s.json"), notify=notify)
+    service.tracker.get_last_activity = MagicMock(return_value={"description": "x (0900-1000)"})
+    assert reminder.check(datetime(2026, 11, 30, 10, 10))["state"] == "ok"
+    assert reminder.check(datetime(2026, 11, 30, 10, 20))["state"] == "overdue"
+    reminder.check(datetime(2026, 11, 30, 10, 25))
+    assert notify.call_count == 1
+    reminder.check(datetime(2026, 11, 30, 10, 36))
+    assert notify.call_count == 2
+    reminder.update({"enabled": False})
+    reminder.check(datetime(2026, 11, 30, 11, 0))
+    assert notify.call_count == 2
+
+
+def test_reminder_validates_threshold(service, tmp_path):
+    reminder = svc.Reminder(service, svc.AppState(tmp_path / "s.json"))
+    with pytest.raises(svc.ApiError):
+        reminder.update({"threshold_minutes": 1})
+
+
+# --- HTTP server ---------------------------------------------------------------
+
+@pytest.fixture
+def server(service, tmp_path):
+    srv = SynkServer(service, svc.Reminder(service, svc.AppState(tmp_path / "s.json")), token="t0k")
+    srv.start()
+    yield srv
+    srv.stop()
+
+
+def _call(srv, path, token="t0k", body=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{srv.port}{path}",
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"X-Synk-Token": token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req) as res:
+            return res.status, res.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def test_server_requires_token(server):
+    assert _call(server, "/api/status", token="wrong")[0] == 403
+    status, body = _call(server, "/api/status")
+    assert status == 200 and json.loads(body)["connected"] is True
+
+
+def test_server_serves_static_and_blocks_traversal(server):
+    status, body = _call(server, "/")
+    assert status == 200 and b"<title>Synk</title>" in body
+    assert _call(server, "/../service.py")[0] == 404
+    assert _call(server, "/%2e%2e/service.py")[0] == 404
+
+
+def test_server_maps_api_errors(server):
+    status, body = _call(server, "/api/duration", body={"start": "nope", "end": "1"})
+    assert status == 400 and "Start time" in json.loads(body)["error"]
+
+
+def test_server_focus_calls_callback(server):
+    called = []
+    server.on_focus = lambda: called.append(True)
+    assert _call(server, "/api/focus", body={})[0] == 200
+    assert called == [True]

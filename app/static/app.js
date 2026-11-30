@@ -1,0 +1,805 @@
+'use strict';
+
+/* ======================================================================
+ * Synk desktop app — front end
+ * Talks to the local Python API (app/server.py), which wraps logic.py.
+ * ==================================================================== */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+const JIRA_KEY = /^[A-Za-z][A-Za-z0-9]+-\d+$/;
+const PALETTE = ['#5b5bd6', '#0f9d8a', '#e0662f', '#c03f8f', '#2f80d1', '#8a6d1d', '#7a4fd0', '#2e9d4d', '#d14545', '#3b8a9e'];
+
+const state = {
+  date: todayISO(),
+  view: 'day',
+  status: null,
+  day: null,
+  week: null,
+  projects: null,
+  jiraVerified: null,
+  jiraRecent: null,
+  preview: null,
+  startAuto: true,
+  saving: false,
+  seq: { day: 0, week: 0, projects: 0, preview: 0, jira: 0 },
+  reminder: null,
+  started: false,
+};
+
+/* ---------------- utilities ---------------- */
+
+function pad(n) { return String(n).padStart(2, '0'); }
+function toISO(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
+function todayISO() { return toISO(new Date()); }
+function fromISO(s) { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
+function addDays(iso, n) { const d = fromISO(iso); d.setDate(d.getDate() + n); return toISO(d); }
+function toMinutes(hhmm) { const [h, m] = hhmm.split(':').map(Number); return h * 60 + m; }
+function fromMinutes(min) { return `${pad(Math.floor(min / 60))}:${pad(min % 60)}`; }
+function fmtHours(hours) { const m = Math.round((hours || 0) * 60); return `${Math.floor(m / 60)}:${pad(m % 60)}`; }
+function fmtDur(min) { return min >= 60 ? `${Math.floor(min / 60)}h${min % 60 ? ` ${min % 60}m` : ''}` : `${min} min`; }
+function nowHHMM() { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function colorFor(name) {
+  let h = 0;
+  for (const ch of String(name)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return PALETTE[h % PALETTE.length];
+}
+function longDate(iso, opts = { weekday: 'long', day: 'numeric', month: 'long' }) {
+  return fromISO(iso).toLocaleDateString(undefined, opts);
+}
+function relativeDay(iso) {
+  const diff = Math.round((fromISO(iso) - fromISO(todayISO())) / 86400000);
+  if (diff === 0) return 'Today';
+  if (diff === -1) return 'Yesterday';
+  if (diff === 1) return 'Tomorrow';
+  return diff < 0 ? `${-diff} days ago` : `in ${diff} days`;
+}
+function debounce(fn, ms) {
+  let t;
+  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+}
+function isTyping(el) {
+  return el && (el.isContentEditable || ['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName));
+}
+
+async function api(path, { method = 'GET', body } = {}) {
+  const res = await fetch(path, {
+    method,
+    headers: { 'X-Synk-Token': TOKEN, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = {};
+  try { data = await res.json(); } catch (_) { /* empty */ }
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function toast(message, kind = 'ok', ms = 4200) {
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = message;
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), ms);
+}
+
+function showBanner(kind, text, actions = []) {
+  const b = $('#banner');
+  b.className = `banner ${kind}`;
+  $('.banner-text', b).textContent = text;
+  const box = $('.banner-actions', b);
+  box.innerHTML = '';
+  for (const a of actions) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn small ghost';
+    btn.textContent = a.label;
+    btn.addEventListener('click', a.onClick);
+    box.appendChild(btn);
+  }
+}
+function hideBanner() { $('#banner').classList.add('hidden'); }
+
+/* ---------------- connection ---------------- */
+
+function renderConn() {
+  const pill = $('#conn-pill');
+  const st = state.status;
+  pill.classList.remove('ok', 'busy', 'bad');
+  let label = 'Offline';
+  if (!st || st.connecting) { pill.classList.add('busy'); label = 'Connecting…'; }
+  else if (st.connected) {
+    pill.classList.add('ok');
+    const jira = st.jira_instances.length;
+    label = `Moco${jira ? ` · ${jira} JIRA` : ''}`;
+    const who = st.user && st.user.firstname ? `${st.user.firstname} ${st.user.lastname || ''}`.trim() : 'you';
+    pill.title = `Connected to ${st.moco_subdomain}.mocoapp.com as ${who}` +
+      (jira ? `\nJIRA: ${st.jira_instances.join(', ')}` : '') + '\nClick to reconnect';
+  } else { pill.classList.add('bad'); label = 'Not connected'; pill.title = st.error || ''; }
+  $('.label', pill).textContent = label;
+  renderRulesHint();
+}
+
+async function pollStatus() {
+  try {
+    state.status = await api('/api/status');
+  } catch (e) {
+    showBanner('error', `Can't reach the Synk backend: ${e.message}`, [{ label: 'Retry', onClick: pollStatus }]);
+    return;
+  }
+  renderConn();
+  const st = state.status;
+  if (st.connecting) {
+    showBanner('info', 'Connecting to Moco and JIRA…');
+    setTimeout(pollStatus, 700);
+    return;
+  }
+  if (!st.connected) {
+    showBanner('error', st.error || 'Not connected.', [
+      { label: 'Retry', onClick: reconnect },
+      { label: 'Open settings', onClick: () => switchView('settings') },
+    ]);
+    if (!st.configured) switchView('settings');
+    renderDayEmpty('Not connected', 'Check your settings, then retry.');
+    return;
+  }
+  hideBanner();
+  loadCurrentView();
+  loadProjects();
+  refreshReminder();
+  if (!state.started) {
+    state.started = true;
+    setInterval(refreshReminder, 60000);
+    setInterval(renderReminder, 20000);
+  }
+}
+
+async function reconnect() {
+  state.status = { ...(state.status || {}), connecting: true };
+  renderConn();
+  showBanner('info', 'Reconnecting…');
+  try { await api('/api/connect', { method: 'POST' }); } catch (_) { /* status poll reports */ }
+  state.projects = null;
+  pollStatus();
+}
+
+function connected() { return state.status && state.status.connected; }
+
+/* ---------------- views & date ---------------- */
+
+function switchView(view) {
+  state.view = view;
+  for (const b of $$('.seg')) b.classList.toggle('active', b.dataset.view === view);
+  for (const v of ['day', 'week', 'settings']) $(`#view-${v}`).classList.toggle('hidden', v !== view);
+  $('#datenav').style.visibility = view === 'settings' ? 'hidden' : '';
+  if (view === 'settings') loadSettings();
+  else loadCurrentView();
+}
+
+function setDate(iso) {
+  if (!iso) return;
+  const changed = iso !== state.date;
+  state.date = iso;
+  $('#date').value = iso;
+  $('#form-date').textContent = `for ${longDate(iso, { weekday: 'short', day: 'numeric', month: 'short' })}`;
+  if (changed && connected()) {
+    loadCurrentView();
+    loadProjects();
+  }
+}
+
+function step(dir) {
+  setDate(addDays(state.date, dir * (state.view === 'week' ? 7 : 1)));
+}
+
+function loadCurrentView() {
+  if (!connected()) return;
+  if (state.view === 'day') loadDay();
+  else if (state.view === 'week') loadWeek();
+}
+
+/* ---------------- day view ---------------- */
+
+function renderDayEmpty(title, text) {
+  $('#timeline').innerHTML = '';
+  $('#entries').innerHTML = `<li class="empty"><strong>${esc(title)}</strong>${esc(text)}</li>`;
+}
+
+async function loadDay() {
+  const seq = ++state.seq.day;
+  const date = state.date;
+  renderDayHeader(date, null);
+  if (!state.day || state.day.date !== date) {
+    $('#entries').innerHTML = '<li class="skeleton"></li><li class="skeleton"></li><li class="skeleton"></li>';
+    $('#timeline').innerHTML = '';
+  }
+  try {
+    const data = await api(`/api/day?date=${date}`);
+    if (seq !== state.seq.day) return;
+    state.day = data;
+    renderDay();
+    prefillStart();
+    schedulePreview();
+  } catch (e) {
+    if (seq !== state.seq.day) return;
+    renderDayEmpty('Could not load entries', e.message);
+  }
+}
+
+function renderDayHeader(date, day) {
+  $('#day-title').textContent = longDate(date);
+  const rel = relativeDay(date);
+  const count = day ? day.entries.length : null;
+  $('#day-sub').textContent = count === null ? rel : `${rel} · ${count} ${count === 1 ? 'entry' : 'entries'}`;
+  $('#day-total').textContent = day ? fmtHours(day.total_hours) : '–';
+}
+
+function timedEntries() {
+  return (state.day ? state.day.entries : []).filter(e => e.start && e.end);
+}
+
+function renderDay() {
+  const day = state.day;
+  renderDayHeader(day.date, day);
+  renderTimeline();
+  const list = $('#entries');
+  if (!day.entries.length) {
+    renderDayEmpty('No entries yet', 'Fill in the form to log your first block of time for this day.');
+    renderTimeline();
+    return;
+  }
+  const parts = [];
+  let prev = null;
+  for (const e of day.entries) {
+    let overlap = false;
+    if (prev && prev.end && e.start) {
+      const gap = toMinutes(e.start) - toMinutes(prev.end);
+      if (gap > 0) {
+        parts.push(`<li class="gap"><span>Gap ${prev.end}–${e.start} · ${fmtDur(gap)}</span>
+          <button type="button" class="chip" data-fill="${prev.end}-${e.start}">Fill this gap</button></li>`);
+      } else if (gap < 0) overlap = true;
+    }
+    const color = colorFor(e.project);
+    const time = e.start
+      ? `${e.start}<br><span class="to">${e.end}</span>`
+      : '<span class="to">no time</span>';
+    const desc = e.jira_key ? e.description.replace(new RegExp(`^${e.jira_key}\\s*`, 'i'), '') : e.description;
+    parts.push(`<li class="entry" style="--c:${color}">
+      <div class="e-time">${time}</div>
+      <div class="e-main">
+        <div class="e-title"><span class="e-project">${esc(e.project)}</span>${e.customer ? `<span class="e-customer">${esc(e.customer)}</span>` : ''}
+          ${overlap ? '<span class="overlap-flag" title="Overlaps the previous entry">⚠ overlap</span>' : ''}</div>
+        <div class="e-desc">${e.jira_key ? `<span class="jira-chip">${esc(e.jira_key)}</span>` : ''}${esc(desc) || '<span class="muted">No description</span>'}</div>
+      </div>
+      <div class="e-meta"><span class="e-hours">${fmtHours(e.hours)}</span><span class="e-task${e.billable === false ? ' nonbill' : ''}">${esc(e.task)}</span></div>
+    </li>`);
+    if (e.end) prev = e;
+  }
+  list.innerHTML = parts.join('');
+}
+
+function renderTimeline() {
+  const tl = $('#timeline');
+  const entries = timedEntries();
+  const draft = state.preview;
+  const isToday = state.date === todayISO();
+  let lo = 8 * 60, hi = 18 * 60;
+  for (const e of entries) { lo = Math.min(lo, toMinutes(e.start)); hi = Math.max(hi, toMinutes(e.end)); }
+  if (draft) { lo = Math.min(lo, toMinutes(draft.start)); hi = Math.max(hi, toMinutes(draft.end)); }
+  lo = Math.floor(lo / 60) * 60;
+  hi = Math.ceil(hi / 60) * 60;
+  const span = Math.max(hi - lo, 60);
+  const pct = m => ((m - lo) / span) * 100;
+
+  let blocks = '';
+  for (const e of entries) {
+    const s = toMinutes(e.start), en = toMinutes(e.end);
+    blocks += `<div class="block" style="--c:${colorFor(e.project)};left:${pct(s)}%;width:${Math.max(pct(en) - pct(s), 0.4)}%" title="${esc(`${e.start}–${e.end} ${e.project}`)}"></div>`;
+  }
+  if (draft) {
+    const s = toMinutes(draft.start), en = toMinutes(draft.end);
+    blocks += `<div class="block draft" style="left:${pct(s)}%;width:${Math.max(pct(en) - pct(s), 0.4)}%" title="New entry"></div>`;
+  }
+  let ticks = '';
+  const stepH = span > 12 * 60 ? 3 : 2;
+  for (let m = lo; m <= hi; m += stepH * 60) ticks += `<span class="tick" style="left:${pct(m)}%">${pad(m / 60)}</span>`;
+  let now = '';
+  if (isToday) {
+    const n = toMinutes(nowHHMM());
+    if (n >= lo && n <= hi) now = `<span class="now" style="left:${pct(n)}%" title="Now"></span>`;
+  }
+  tl.innerHTML = `<div class="rail">${blocks}</div>${now}${ticks}`;
+}
+
+/* ---------------- projects & tasks ---------------- */
+
+async function loadProjects() {
+  if (!connected()) return;
+  const seq = ++state.seq.projects;
+  const sel = $('#f-project');
+  if (!state.projects) sel.innerHTML = '<option>Loading projects…</option>';
+  try {
+    const data = await api(`/api/projects?date=${state.date}`);
+    if (seq !== state.seq.projects) return;
+    state.projects = data;
+    renderProjects();
+  } catch (e) {
+    if (seq !== state.seq.projects) return;
+    sel.innerHTML = '<option value="">Could not load projects</option>';
+    toast(e.message, 'error');
+  }
+}
+
+function currentProject() {
+  const id = $('#f-project').value;
+  return state.projects ? state.projects.projects.find(p => String(p.id) === id) : null;
+}
+
+function renderProjects() {
+  const sel = $('#f-project');
+  const previous = sel.dataset.chosen || '';
+  const { projects, default_project_id } = state.projects;
+  if (!projects.length) {
+    sel.innerHTML = '<option value="">No assigned projects with active tasks</option>';
+    renderTasks();
+    return;
+  }
+  const groups = new Map();
+  for (const p of projects) {
+    if (!groups.has(p.customer)) groups.set(p.customer, []);
+    groups.get(p.customer).push(p);
+  }
+  let html = '';
+  for (const [customer, items] of groups) {
+    html += `<optgroup label="${esc(customer)}">`;
+    for (const p of items) {
+      const star = p.id === default_project_id ? ' ★' : '';
+      html += `<option value="${p.id}">${esc(p.name)}${star}</option>`;
+    }
+    html += '</optgroup>';
+  }
+  sel.innerHTML = html;
+  const ids = projects.map(p => String(p.id));
+  sel.value = ids.includes(previous) ? previous : String(default_project_id ?? projects[0].id);
+  renderTasks();
+}
+
+function renderTasks(preferDefault = false) {
+  const sel = $('#f-task');
+  const project = currentProject();
+  if (!project) { sel.innerHTML = ''; return; }
+  const previous = preferDefault ? '' : sel.value;
+  sel.innerHTML = project.tasks.map(t => `<option value="${t.id}">${esc(t.name)}${t.id === project.default_task_id ? ' ★' : ''}</option>`).join('');
+  const ids = project.tasks.map(t => String(t.id));
+  sel.value = ids.includes(previous) ? previous : String(project.default_task_id ?? (project.tasks[0] || {}).id ?? '');
+}
+
+/* ---------------- JIRA ---------------- */
+
+function setJiraStatus(kind, text) {
+  const el = $('#jira-status');
+  el.className = `hint ${kind || ''}`;
+  el.textContent = text || '';
+}
+
+async function verifyJira() {
+  const input = $('#f-jira');
+  const key = input.value.trim().toUpperCase();
+  input.classList.remove('invalid');
+  if (!key) { state.jiraVerified = null; setJiraStatus('', ''); return null; }
+  if (state.jiraVerified && state.jiraVerified.key === key) return state.jiraVerified;
+  if (!JIRA_KEY.test(key)) { setJiraStatus('bad', 'Use the format PROJ-123.'); return null; }
+  const seq = ++state.seq.jira;
+  setJiraStatus('busy', `Checking ${key}…`);
+  try {
+    const res = await api(`/api/jira/verify?key=${encodeURIComponent(key)}`);
+    if (seq !== state.seq.jira) return null;
+    state.jiraVerified = res;
+    setJiraStatus('ok', `✓ ${res.summary}`);
+    schedulePreview();
+    return res;
+  } catch (e) {
+    if (seq !== state.seq.jira) return null;
+    state.jiraVerified = null;
+    input.classList.add('invalid');
+    setJiraStatus('bad', e.message);
+    return null;
+  }
+}
+
+async function toggleJiraMenu(force) {
+  const menu = $('#jira-menu');
+  const open = force !== undefined ? force : menu.classList.contains('hidden');
+  menu.classList.toggle('hidden', !open);
+  if (!open) return;
+  if (!state.jiraRecent) {
+    menu.innerHTML = '<div class="m-empty">Loading your recent tickets…</div>';
+    try {
+      state.jiraRecent = (await api('/api/jira/recent')).issues;
+    } catch (e) {
+      menu.innerHTML = `<div class="m-empty">${esc(e.message)}</div>`;
+      return;
+    }
+  }
+  if (!state.jiraRecent.length) {
+    menu.innerHTML = '<div class="m-empty">No in-progress or recently updated tickets assigned to you.</div>';
+    return;
+  }
+  menu.innerHTML = state.jiraRecent.map((i, idx) => `<button type="button" data-idx="${idx}">
+    <span class="m-inst">${esc(i.instance)}</span><span class="m-key">${esc(i.key)}</span>${esc(i.summary)}</button>`).join('');
+}
+
+function pickJira(issue) {
+  $('#f-jira').value = issue.key;
+  $('#f-jira').classList.remove('invalid');
+  state.jiraVerified = { key: issue.key, summary: issue.summary };
+  setJiraStatus('ok', `✓ ${issue.summary}`);
+  toggleJiraMenu(false);
+  schedulePreview();
+  $('#f-comment').focus();
+}
+
+/* ---------------- time & preview ---------------- */
+
+function prefillStart() {
+  const last = state.day && state.day.last_end;
+  const btn = $('#use-last');
+  btn.hidden = !last;
+  if (last) btn.textContent = `after last · ${last}`;
+  const input = $('#f-start');
+  if (state.startAuto) input.value = last || '';
+}
+
+function renderRulesHint() {
+  const r = state.status && state.status.rules;
+  if (!r) { $('#rules-hint').textContent = ''; return; }
+  const bits = [];
+  if (r.rounding_hours) bits.push(`rounded to ${Math.round(r.rounding_hours * 60)} min`);
+  if (r.min_minutes) bits.push(`min ${r.min_minutes} min`);
+  if (r.max_minutes) bits.push(`max ${fmtDur(r.max_minutes)}`);
+  $('#rules-hint').textContent = bits.length ? `Durations are ${bits.join(', ')}.` : '';
+}
+
+const schedulePreview = debounce(runPreview, 220);
+
+async function runPreview() {
+  const start = $('#f-start').value.trim();
+  const end = $('#f-end').value.trim();
+  const box = $('#preview');
+  const seq = ++state.seq.preview;
+  if (!start || !end || !connected()) {
+    state.preview = null;
+    box.className = 'preview';
+    box.innerHTML = '<span class="muted">Enter start and end (e.g. <b>1730</b>) or hours (e.g. <b>1.5</b>).</span>';
+    if (state.day) renderTimeline();
+    return;
+  }
+  try {
+    const r = await api('/api/duration', {
+      method: 'POST',
+      body: {
+        start, end, date: state.date,
+        project_id: $('#f-project').value || null,
+        jira_key: $('#f-jira').value.trim(),
+        comment: $('#f-comment').value,
+      },
+    });
+    if (seq !== state.seq.preview) return;
+    state.preview = r;
+    const overlaps = timedEntries().filter(e => toMinutes(e.start) < toMinutes(r.end) && toMinutes(r.start) < toMinutes(e.end));
+    box.className = 'preview';
+    box.innerHTML = `<span class="p-main">${r.start} → ${r.end} · ${fmtHours(r.hours)} h</span>
+      <span class="p-desc">${esc(r.description)}</span>
+      ${overlaps.length ? `<span class="p-warn">⚠ Overlaps ${overlaps.map(o => `${o.start}–${o.end}`).join(', ')}</span>` : ''}`;
+  } catch (e) {
+    if (seq !== state.seq.preview) return;
+    state.preview = null;
+    box.className = 'preview bad';
+    box.textContent = e.message;
+  }
+  if (state.day) renderTimeline();
+}
+
+/* ---------------- save ---------------- */
+
+async function saveEntry(ev) {
+  if (ev) ev.preventDefault();
+  if (state.saving || !connected()) return;
+  const body = {
+    date: state.date,
+    project_id: $('#f-project').value,
+    task_id: $('#f-task').value,
+    jira_key: $('#f-jira').value.trim().toUpperCase(),
+    comment: $('#f-comment').value.trim(),
+    start: $('#f-start').value.trim(),
+    end: $('#f-end').value.trim(),
+  };
+  if (!body.project_id || !body.task_id) { toast('Pick a project and a task.', 'error'); return; }
+  if (!body.start) { $('#f-start').focus(); toast('When did you start?', 'error'); return; }
+  if (!body.end) { $('#f-end').focus(); toast('When did you finish?', 'error'); return; }
+  if (body.jira_key && !(await verifyJira())) { $('#f-jira').focus(); return; }
+
+  state.saving = true;
+  const btn = $('#save-btn');
+  btn.disabled = true;
+  $('span', btn).textContent = 'Saving…';
+  try {
+    const r = await api('/api/entries', { method: 'POST', body });
+    if (r.warning) toast(r.warning, 'warn', 8000);
+    else toast(`Saved ${r.start}–${r.end} to Moco${r.jira_logged ? ' · JIRA worklog added' : ''}`);
+    $('#f-jira').value = '';
+    $('#f-comment').value = '';
+    $('#f-end').value = '';
+    $('#f-start').value = r.end;
+    state.startAuto = true;
+    state.jiraVerified = null;
+    setJiraStatus('', '');
+    state.jiraRecent = null;
+    state.preview = null;
+    await loadDay();
+    loadProjects();
+    refreshReminder(true);
+    $('#f-jira').focus();
+  } catch (e) {
+    toast(e.message, 'error', 7000);
+  } finally {
+    state.saving = false;
+    btn.disabled = false;
+    $('span', btn).textContent = 'Save entry';
+  }
+}
+
+/* ---------------- week view ---------------- */
+
+async function loadWeek() {
+  const seq = ++state.seq.week;
+  $('#week-grid').innerHTML = '<div class="skeleton" style="grid-column:1/-1;height:220px"></div>';
+  try {
+    const data = await api(`/api/week?date=${state.date}`);
+    if (seq !== state.seq.week) return;
+    state.week = data;
+    renderWeek();
+  } catch (e) {
+    if (seq !== state.seq.week) return;
+    $('#week-grid').innerHTML = `<div class="empty" style="grid-column:1/-1"><strong>Could not load the week</strong>${esc(e.message)}</div>`;
+  }
+}
+
+function renderWeek() {
+  const w = state.week;
+  const f = fromISO(w.from), t = fromISO(w.to);
+  $('#week-title').textContent = `${f.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })} – ${t.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`;
+  const thisMonday = addDays(todayISO(), -((new Date().getDay() + 6) % 7));
+  const weeksAgo = Math.round((fromISO(thisMonday) - f) / (7 * 86400000));
+  $('#week-sub').textContent = weeksAgo === 0 ? 'This week' : weeksAgo === 1 ? 'Last week' : weeksAgo > 0 ? `${weeksAgo} weeks ago` : `In ${-weeksAgo} weeks`;
+  $('#week-total').textContent = fmtHours(w.total_hours);
+  const maxH = Math.max(8, ...w.days.map(d => d.total_hours));
+  const today = todayISO();
+  $('#week-grid').innerHTML = w.days.map((d, i) => {
+    const entries = d.entries.map(e => `<div class="wentry" style="--c:${colorFor(e.project)}">
+      <div class="wt">${e.start ? `${e.start}–${e.end}` : fmtHours(e.hours)}</div>
+      <div class="wp">${esc(e.project)}</div>
+      <div class="wd">${esc(e.description)}</div></div>`).join('');
+    return `<div class="wday${d.date === today ? ' today' : ''}${i >= 5 ? ' weekend' : ''}">
+      <button type="button" class="wday-head" data-day="${d.date}" title="Open this day">
+        <span><span class="wday-name">${fromISO(d.date).toLocaleDateString(undefined, { weekday: 'short' })}</span>
+        <span class="wday-date">${fromISO(d.date).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</span></span>
+        <span class="wday-total">${d.total_hours ? fmtHours(d.total_hours) : '–'}</span>
+      </button>
+      <div class="wbar"><span style="width:${(d.total_hours / maxH) * 100}%"></span></div>
+      ${entries || '<div class="muted small">No entries</div>'}
+    </div>`;
+  }).join('');
+}
+
+/* ---------------- settings ---------------- */
+
+function addJiraInstance(data = {}) {
+  const node = $('#jira-instance-tpl').content.firstElementChild.cloneNode(true);
+  for (const input of $$('[data-k]', node)) {
+    const k = input.dataset.k;
+    if (k === 'token') input.placeholder = data.token_set ? '•••••••• saved — leave blank to keep' : 'API token';
+    else input.value = data[k] || '';
+    if (k === 'name' && data.name) input.dataset.original = data.name;
+  }
+  $('[data-remove]', node).addEventListener('click', () => node.remove());
+  $('#jira-instances').appendChild(node);
+}
+
+async function loadSettings() {
+  $('#settings-status').textContent = '';
+  try {
+    const [s, r] = await Promise.all([api('/api/settings'), api('/api/reminder')]);
+    $('#s-moco-subdomain').value = s.moco_subdomain;
+    $('#s-moco-key').value = '';
+    $('#s-moco-key').placeholder = s.moco_api_key_set ? '•••••••• saved — leave blank to keep' : 'Your Moco API key';
+    $('#jira-instances').innerHTML = '';
+    s.jira.forEach(addJiraInstance);
+    $('#s-default-task').value = s.default_task_name;
+    $('#s-task-filter').value = s.task_filter_regex;
+    $('#s-min').value = s.min_duration_minutes;
+    $('#s-max').value = s.max_duration_minutes;
+    $('#s-rounding').value = s.duration_rounding_increment;
+    $('#s-rules').value = s.project_duration_rules && s.project_duration_rules !== '{}' ? s.project_duration_rules : '';
+    state.reminder = r;
+    $('#r-enabled').checked = !!r.enabled;
+    $('#r-threshold').value = r.threshold_minutes;
+  } catch (e) {
+    $('#settings-status').textContent = e.message;
+  }
+}
+
+async function saveSettings(ev) {
+  ev.preventDefault();
+  const jira = $$('.jira-instance').map(node => {
+    const o = {};
+    for (const input of $$('[data-k]', node)) o[input.dataset.k] = input.value.trim();
+    return o;
+  });
+  const body = {
+    moco_subdomain: $('#s-moco-subdomain').value.trim(),
+    moco_api_key: $('#s-moco-key').value.trim(),
+    jira,
+    default_task_name: $('#s-default-task').value.trim(),
+    task_filter_regex: $('#s-task-filter').value.trim(),
+    min_duration_minutes: $('#s-min').value.trim(),
+    max_duration_minutes: $('#s-max').value.trim(),
+    duration_rounding_increment: $('#s-rounding').value.trim(),
+    project_duration_rules: $('#s-rules').value.trim(),
+  };
+  const btn = $('#settings-save');
+  btn.disabled = true;
+  $('#settings-status').textContent = 'Saving and reconnecting…';
+  state.status = { ...(state.status || {}), connecting: true };
+  renderConn();
+  try {
+    const st = await api('/api/settings', { method: 'POST', body });
+    state.status = st;
+    state.projects = null;
+    state.jiraRecent = null;
+    renderConn();
+    if (st.connected) {
+      $('#settings-status').textContent = '';
+      toast('Settings saved. Connected.');
+      hideBanner();
+      loadSettings();
+      loadProjects();
+      refreshReminder(true);
+      if (!state.started) pollStatus();
+    } else {
+      $('#settings-status').textContent = `Saved, but: ${st.error}`;
+    }
+  } catch (e) {
+    $('#settings-status').textContent = e.message;
+    pollStatus();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------------- reminder ---------------- */
+
+async function refreshReminder(check = false) {
+  try {
+    state.reminder = await api(check ? '/api/reminder/check' : '/api/reminder', { method: check ? 'POST' : 'GET' });
+    renderReminder();
+  } catch (_) { /* not critical */ }
+}
+
+function renderReminder() {
+  const pill = $('#reminder-pill');
+  const r = state.reminder;
+  pill.classList.remove('overdue');
+  if (!r || !connected() || ['offline', 'error', 'unknown'].includes(r.state)) { pill.classList.add('hidden'); return; }
+  pill.classList.remove('hidden');
+  if (r.state === 'no_entries') { pill.textContent = 'Nothing logged today'; return; }
+  if (!r.last_end) { pill.classList.add('hidden'); return; }
+  const since = toMinutes(nowHHMM()) - toMinutes(r.last_end);
+  if (since <= 0) { pill.textContent = `Logged until ${r.last_end}`; return; }
+  pill.textContent = `Last entry ended ${since < 90 ? `${since} min` : fmtDur(since)} ago`;
+  if (since > r.threshold_minutes) pill.classList.add('overdue');
+}
+
+async function updateReminder(values) {
+  try {
+    state.reminder = await api('/api/reminder', { method: 'POST', body: values });
+    renderReminder();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+/* ---------------- wiring ---------------- */
+
+function bind() {
+  for (const b of $$('.seg')) b.addEventListener('click', () => switchView(b.dataset.view));
+  $('#prev').addEventListener('click', () => step(-1));
+  $('#next').addEventListener('click', () => step(1));
+  $('#today').addEventListener('click', () => setDate(todayISO()));
+  $('#date').addEventListener('change', e => setDate(e.target.value));
+  $('#conn-pill').addEventListener('click', reconnect);
+
+  $('#f-project').addEventListener('change', e => {
+    e.target.dataset.chosen = e.target.value;
+    renderTasks(true);
+    schedulePreview();
+  });
+  $('#f-start').addEventListener('input', () => { state.startAuto = false; schedulePreview(); });
+  $('#f-end').addEventListener('input', schedulePreview);
+  $('#f-comment').addEventListener('input', schedulePreview);
+  $('#use-last').addEventListener('click', () => {
+    if (state.day && state.day.last_end) { $('#f-start').value = state.day.last_end; state.startAuto = true; schedulePreview(); $('#f-end').focus(); }
+  });
+  $('#use-now').addEventListener('click', () => { $('#f-end').value = nowHHMM(); schedulePreview(); });
+
+  const jira = $('#f-jira');
+  const verifySoon = debounce(() => { if (JIRA_KEY.test(jira.value.trim())) verifyJira(); }, 650);
+  jira.addEventListener('input', () => {
+    state.jiraVerified = null;
+    jira.classList.remove('invalid');
+    setJiraStatus('', '');
+    verifySoon();
+    schedulePreview();
+  });
+  jira.addEventListener('blur', () => { jira.value = jira.value.trim().toUpperCase(); if (jira.value) verifyJira(); });
+  jira.addEventListener('keydown', e => {
+    if (e.key === '?' ) { e.preventDefault(); toggleJiraMenu(true); }
+    if (e.key === 'Escape') toggleJiraMenu(false);
+  });
+  $('#jira-recent-btn').addEventListener('click', () => toggleJiraMenu());
+  $('#jira-menu').addEventListener('click', e => {
+    const b = e.target.closest('button[data-idx]');
+    if (b) pickJira(state.jiraRecent[Number(b.dataset.idx)]);
+  });
+  document.addEventListener('click', e => {
+    if (!e.target.closest('#jira-field')) toggleJiraMenu(false);
+  });
+
+  $('#entries').addEventListener('click', e => {
+    const b = e.target.closest('[data-fill]');
+    if (!b) return;
+    const [s, en] = b.dataset.fill.split('-');
+    $('#f-start').value = s;
+    $('#f-end').value = en;
+    state.startAuto = false;
+    schedulePreview();
+    $('#f-comment').focus();
+  });
+  $('#week-grid').addEventListener('click', e => {
+    const b = e.target.closest('[data-day]');
+    if (b) { setDate(b.dataset.day); switchView('day'); }
+  });
+
+  $('#entry-form').addEventListener('submit', saveEntry);
+  $('#settings-form').addEventListener('submit', saveSettings);
+  $('#add-jira').addEventListener('click', () => addJiraInstance());
+  $('#r-enabled').addEventListener('change', e => updateReminder({ enabled: e.target.checked }));
+  $('#r-threshold').addEventListener('change', e => updateReminder({ threshold_minutes: e.target.value }));
+  $('#r-test').addEventListener('click', async () => {
+    try { await api('/api/reminder/test', { method: 'POST' }); toast('Test notification sent.'); }
+    catch (e) { toast(e.message, 'error'); }
+  });
+
+  document.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && state.view === 'day') { e.preventDefault(); saveEntry(); return; }
+    if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (state.view === 'settings') return;
+    if (e.key === 'ArrowLeft') step(-1);
+    else if (e.key === 'ArrowRight') step(1);
+    else if (e.key === 't' || e.key === 'T') setDate(todayISO());
+    else if (e.key === 'n' || e.key === 'N') { e.preventDefault(); switchView('day'); $('#f-project').focus(); }
+  });
+
+  // Keep "today" correct and the now-marker moving when the app stays open.
+  setInterval(() => { if (state.view === 'day' && state.day) renderTimeline(); }, 60000);
+}
+
+bind();
+setDate(state.date);
+$('#preview').innerHTML = '<span class="muted">Enter start and end (e.g. <b>1730</b>) or hours (e.g. <b>1.5</b>).</span>';
+pollStatus();

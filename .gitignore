@@ -3,3 +3,8 @@ nohup.out
 venv/
 .idea/
 __pycache__
+
+# Editor backup files
+\#*#
+.#*
+*~
