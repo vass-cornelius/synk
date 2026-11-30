@@ -173,6 +173,7 @@ main { padding: 20px 24px 40px; }
   background: var(--c); opacity: .9;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .25);
 }
+.timeline .block.dim { opacity: .2; }
 .timeline .block.draft {
   background: repeating-linear-gradient(135deg, var(--accent) 0 5px, transparent 5px 9px);
   box-shadow: inset 0 0 0 1.5px var(--accent); opacity: .7;
@@ -323,24 +324,84 @@ input.invalid { border-color: var(--danger); }
 .menu .m-empty { padding: 10px; color: var(--muted); }
 
 /* ---------- week ---------- */
-.week-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 10px; }
-.wday {
-  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px;
-  min-height: 220px; display: flex; flex-direction: column; gap: 6px; background: var(--surface);
-}
-.wday.today { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
-.wday.weekend { background: var(--surface-2); }
-.wday-head { display: flex; justify-content: space-between; align-items: baseline; border: 0; background: none; padding: 0; text-align: left; }
-.wday-head:hover .wday-name { color: var(--accent); }
-.wday-name { font-weight: 650; }
-.wday-date { color: var(--muted); font-size: 12px; }
-.wday-total { font: 600 13px var(--mono); font-variant-numeric: tabular-nums; }
 .wbar { height: 5px; border-radius: 4px; background: var(--surface-3); overflow: hidden; }
-.wbar span { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
-.wentry { font-size: 12px; padding: 5px 0 5px 8px; border-left: 3px solid var(--c); }
-.wentry .wt { font-family: var(--mono); color: var(--muted); font-size: 11px; }
-.wentry .wp { font-weight: 600; }
-.wentry .wd { color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.wbar > div { display: flex; height: 100%; gap: 1px; border-radius: 4px; overflow: hidden; }
+.wbar > div > span { display: block; height: 100%; flex-basis: 0; background: var(--c); }
+
+/* ---------- hours per project ---------- */
+[hidden] { display: none !important; }
+.pt-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--c); }
+.pt-name { min-width: 0; display: flex; gap: 8px; align-items: baseline; }
+.pt-project { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-customer { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.day-projects { margin: 0 0 14px; padding: 12px 12px 6px; border-radius: var(--radius-sm); background: var(--surface-2); }
+.ptotals-bar { display: flex; gap: 2px; height: 8px; border-radius: 4px; overflow: hidden; margin-bottom: 8px; }
+.ptotals-bar span { flex-basis: 0; background: var(--c); }
+.ptotals { list-style: none; margin: 0; padding: 0; }
+.ptotals li { padding: 5px 0; font-size: 13px; }
+.ptotals li + li { border-top: 1px solid var(--border); }
+.ptotals li button {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 10px; align-items: center;
+  width: 100%; padding: 0; border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer;
+}
+.ptotals li button:hover .pt-project { color: var(--accent); }
+.ptotals li button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.ptotals li.dim, .ptotals-bar span.dim { opacity: .4; }
+.ptotals li.active .pt-project { color: var(--accent); }
+
+.day-filter {
+  display: flex; align-items: center; gap: 10px; margin: -4px 0 14px; padding: 8px 10px 8px 12px;
+  border-radius: var(--radius-sm); background: color-mix(in srgb, var(--c) 12%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--c) 35%, transparent);
+}
+.day-filter .chip { align-self: center; }
+.day-filter .df-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.empty .chip { margin-top: 10px; }
+.pt-share { color: var(--muted); font: 12px var(--mono); font-variant-numeric: tabular-nums; }
+.pt-hours { font: 600 13px var(--mono); font-variant-numeric: tabular-nums; min-width: 44px; text-align: right; }
+
+.table-scroll { overflow-x: auto; }
+.ptable { width: 100%; border-collapse: collapse; font-size: 13px; }
+.ptable th, .ptable td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+.ptable thead th { font-size: 12px; font-weight: 600; color: var(--muted); }
+.ptable thead th.today { color: var(--accent); }
+.ptable tbody th { font-weight: normal; white-space: nowrap; }
+.ptable tbody th > * { vertical-align: middle; }
+.ptable tbody th .pt-dot { display: inline-block; margin-right: 8px; }
+.ptable tbody th .pt-name { display: inline-flex; max-width: calc(100% - 20px); }
+.ptable .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ptable .weekend { background: var(--surface-2); }
+.ptable .total-col { font-weight: 650; }
+.ptable tbody tr:hover { background: var(--surface-2); }
+
+/* Week table: comes after the generic .ptable rules so it can override them. */
+.wtable { table-layout: fixed; min-width: 800px; }  /* below this the .table-scroll wrapper scrolls */
+.wtable tr > :first-child { position: sticky; left: 0; z-index: 1; background: var(--surface); }
+.wtable col.c-day { width: 78px; }
+.wtable col.c-total { width: 76px; }
+.wtable .day-col, .wtable .wk-booked td, .wtable tbody td { padding-left: 8px; padding-right: 8px; }
+.wk-day {
+  display: block; width: 100%; border: 0; background: none; padding: 0;
+  font: inherit; font-family: var(--font); color: inherit; text-align: right; cursor: pointer;
+}
+.wk-name { display: block; font-weight: 650; color: var(--text); font-size: 13px; }
+.wk-date { display: block; font-weight: normal; color: var(--muted); font-size: 11.5px; }
+.wk-day:hover .wk-name, .wtable th.today .wk-name { color: var(--accent); }
+.wk-day:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.wtable thead th { vertical-align: bottom; }
+.wtable .wk-booked th, .wtable .wk-booked td {
+  vertical-align: top; font: 650 13px var(--mono); font-variant-numeric: tabular-nums; color: var(--text);
+  border-bottom: 1px solid var(--border-strong);
+}
+.wtable .wk-booked th { font-family: var(--font); }
+.wk-booked .wbar { margin-top: 6px; }
+.wtable .wk-booked td.missing { color: var(--warn); }
+.wtable td.has { background: color-mix(in srgb, var(--c) 14%, transparent); }
+.wtable td[data-day] { cursor: pointer; }
+.wtable td[data-day]:hover { box-shadow: inset 0 0 0 1px var(--border-strong); }
+.wtable .wk-empty { text-align: center; padding: 24px; }
+.wtable thead th.total-col { font-family: var(--font); }
 
 /* ---------- settings ---------- */
 .settings { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
@@ -376,7 +437,6 @@ input.invalid { border-color: var(--danger); }
 @media (max-width: 1080px) {
   .day-layout { grid-template-columns: 1fr; }
   .form-panel { position: static; order: -1; }
-  .week-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .topbar { grid-template-columns: auto 1fr auto; }
   .status { display: none; }
 }
@@ -384,7 +444,7 @@ input.invalid { border-color: var(--danger); }
   main { padding: 14px 16px 32px; }
   .topbar { grid-template-columns: 1fr; gap: 10px; padding: 10px 16px; }
   .datenav { justify-self: start; }
-  .grid-2, .grid-3, .week-grid { grid-template-columns: 1fr; }
+  .grid-2, .grid-3 { grid-template-columns: 1fr; }
   .entry { grid-template-columns: 76px minmax(0, 1fr); }
   .e-meta { grid-column: 2; flex-direction: row; align-items: center; }
 }

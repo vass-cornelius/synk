@@ -95,6 +95,39 @@ def test_day_payload_and_last_end(service):
     assert day["last_end"] == "11:00"
 
 
+def test_project_colors_are_stable_and_distinct(tmp_path):
+    colors = svc.ProjectColors(svc.AppState(tmp_path / "s.json"))
+    monday = [{"project_id": 1, "project": "A"}, {"project_id": 2, "project": "B"}, {"project_id": 1, "project": "A"}]
+    colors.assign(monday)
+    assert monday[0]["color"] == monday[2]["color"] != monday[1]["color"]
+
+    # Another day, other order, after a restart: same projects keep their colors, a new one gets a free slot.
+    reloaded = svc.ProjectColors(svc.AppState(tmp_path / "s.json"))
+    tuesday = [{"project_id": 3, "project": "C"}, {"project_id": 2, "project": "B"}, {"project_id": 1, "project": "A"}]
+    reloaded.assign(tuesday)
+    assert tuesday[1]["color"] == monday[1]["color"] and tuesday[2]["color"] == monday[0]["color"]
+    assert tuesday[0]["color"] not in (monday[0]["color"], monday[1]["color"])
+
+
+def test_project_colors_spread_once_palette_is_full(tmp_path):
+    colors = svc.ProjectColors(svc.AppState(tmp_path / "s.json"))
+    entries = [{"project_id": i, "project": str(i)} for i in range(svc.ProjectColors.PALETTE_SIZE + 3)]
+    colors.assign(entries)
+    first = [e["color"] for e in entries[:svc.ProjectColors.PALETTE_SIZE]]
+    assert sorted(first) == list(range(svc.ProjectColors.PALETTE_SIZE))
+    extra = [e["color"] for e in entries[svc.ProjectColors.PALETTE_SIZE:]]
+    assert len(set(extra)) == 3
+
+
+def test_day_and_week_entries_carry_project_color(service):
+    service.tracker.moco_session.get.return_value.json.return_value = [
+        {"id": 1, "date": "2026-11-30", "hours": 1.0, "description": "A (0900-1000)", "project": {"id": 5, "name": "P"}},
+    ]
+    day_color = service.day(date(2026, 11, 30))["entries"][0]["color"]
+    week = service.week(date(2026, 11, 30))
+    assert week["days"][0]["entries"][0]["color"] == day_color
+
+
 def test_duration_applies_rounding_and_rules(service):
     service._project_by_id[1] = PROJECT
     r = service.duration("900", "10:08", project_id=1, day=date(2026, 11, 30), jira_key="proj-1", comment="Work")

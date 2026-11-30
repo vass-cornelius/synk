@@ -55,11 +55,14 @@
               <p class="muted" id="day-sub"></p>
             </div>
             <div class="total">
-              <span class="muted">Booked</span>
+              <span class="muted" id="day-total-label">Booked</span>
               <strong id="day-total">0:00</strong>
+              <span class="muted" id="day-total-of"></span>
             </div>
           </div>
+          <div class="day-filter" id="day-filter" role="status" hidden></div>
           <div class="timeline" id="timeline" aria-hidden="true"></div>
+          <div class="day-projects" id="day-projects" aria-label="Hours per project" hidden></div>
           <ol class="entries" id="entries"></ol>
         </div>
 
@@ -131,7 +134,7 @@
             <strong id="week-total">0:00</strong>
           </div>
         </div>
-        <div class="week-grid" id="week-grid"></div>
+        <div class="week-table" id="week-grid"></div>
       </div>
     </section>
 

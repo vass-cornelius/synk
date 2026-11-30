@@ -9,7 +9,8 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const TOKEN = new URLSearchParams(location.search).get('token') || '';
 const JIRA_KEY = /^[A-Za-z][A-Za-z0-9]+-\d+$/;
-const PALETTE = ['#5b5bd6', '#0f9d8a', '#e0662f', '#c03f8f', '#2f80d1', '#8a6d1d', '#7a4fd0', '#2e9d4d', '#d14545', '#3b8a9e'];
+// Must have ProjectColors.PALETTE_SIZE (service.py) entries: the server hands out the index.
+const PALETTE = ['#2f80d1', '#2e9d4d', '#e0662f', '#c03f8f', '#7a4fd0', '#0f9d8a', '#d14545', '#c99a06', '#5b5bd6', '#8a6d1d', '#3b8a9e', '#56708a'];
 
 const state = {
   date: todayISO(),
@@ -25,6 +26,7 @@ const state = {
   saving: false,
   seq: { day: 0, week: 0, projects: 0, preview: 0, jira: 0 },
   reminder: null,
+  filter: null,       // day view: { key, project, customer, color } to show one project only
   started: false,
 };
 
@@ -43,10 +45,32 @@ function nowHHMM() { const d = new Date(); return `${pad(d.getHours())}:${pad(d.
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-function colorFor(name) {
+function colorFor(entry) {
+  // The server gives each project a fixed palette slot, so it keeps its color on every day and week.
+  if (Number.isInteger(entry.color)) return PALETTE[entry.color % PALETTE.length];
   let h = 0;
-  for (const ch of String(name)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  for (const ch of String(entry.project)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
   return PALETTE[h % PALETTE.length];
+}
+function trunc(s, n) { s = String(s || ''); return s.length > n ? `${s.slice(0, n - 1)}…` : s; }
+function projectKey(e) { return e.project_id != null ? String(e.project_id) : `name:${e.project}`; }
+/** Sums hours per project, largest first. `days` is a list of entry lists (one per day). */
+function projectTotals(days) {
+  const map = new Map();
+  days.forEach((entries, i) => {
+    for (const e of entries) {
+      const k = projectKey(e);
+      if (!map.has(k)) {
+        map.set(k, { key: k, project: e.project, customer: e.customer, color: colorFor(e), hours: 0,
+          perDay: days.map(() => 0), perDayEntries: days.map(() => []) });
+      }
+      const p = map.get(k);
+      p.hours += e.hours || 0;
+      p.perDay[i] += e.hours || 0;
+      p.perDayEntries[i].push(e);
+    }
+  });
+  return Array.from(map.values()).sort((a, b) => b.hours - a.hours || a.project.localeCompare(b.project));
 }
 function longDate(iso, opts = { weekday: 'long', day: 'numeric', month: 'long' }) {
   return fromISO(iso).toLocaleDateString(undefined, opts);
@@ -209,6 +233,8 @@ function loadCurrentView() {
 
 function renderDayEmpty(title, text) {
   $('#timeline').innerHTML = '';
+  $('#day-projects').innerHTML = '';
+  $('#day-projects').hidden = true;
   $('#entries').innerHTML = `<li class="empty"><strong>${esc(title)}</strong>${esc(text)}</li>`;
 }
 
@@ -219,6 +245,8 @@ async function loadDay() {
   if (!state.day || state.day.date !== date) {
     $('#entries').innerHTML = '<li class="skeleton"></li><li class="skeleton"></li><li class="skeleton"></li>';
     $('#timeline').innerHTML = '';
+    $('#day-projects').innerHTML = '';
+    $('#day-projects').hidden = true;
   }
   try {
     const data = await api(`/api/day?date=${date}`);
@@ -236,19 +264,76 @@ async function loadDay() {
 function renderDayHeader(date, day) {
   $('#day-title').textContent = longDate(date);
   const rel = relativeDay(date);
+  const f = state.filter;
+  const shown = day ? filteredEntries(day.entries) : null;
   const count = day ? day.entries.length : null;
-  $('#day-sub').textContent = count === null ? rel : `${rel} · ${count} ${count === 1 ? 'entry' : 'entries'}`;
-  $('#day-total').textContent = day ? fmtHours(day.total_hours) : '–';
+  $('#day-sub').textContent = count === null ? rel
+    : f ? `${rel} · ${shown.length} of ${count} ${count === 1 ? 'entry' : 'entries'}`
+    : `${rel} · ${count} ${count === 1 ? 'entry' : 'entries'}`;
+  $('#day-total-label').textContent = f ? 'This project' : 'Booked';
+  $('#day-total').textContent = day ? fmtHours(f ? shown.reduce((a, e) => a + (e.hours || 0), 0) : day.total_hours) : '–';
+  $('#day-total-of').textContent = f && day ? `of ${fmtHours(day.total_hours)} booked` : '';
+  renderFilterBar();
+}
+
+/* ---------------- project filter (day view) ---------------- */
+
+function filteredEntries(entries) {
+  return state.filter ? entries.filter(e => projectKey(e) === state.filter.key) : entries;
+}
+
+function filterFromEntry(e) {
+  return { key: projectKey(e), project: e.project, customer: e.customer, color: colorFor(e) };
+}
+
+function setFilter(filter) {
+  state.filter = filter;
+  // Only redraw entries we actually have for the shown date (a load may be in flight or have failed).
+  if (state.day && state.day.date === state.date) renderDay();
+  else renderDayHeader(state.date, null);
+}
+
+function renderFilterBar() {
+  const bar = $('#day-filter');
+  const f = state.filter;
+  bar.hidden = !f;
+  if (!f) { bar.innerHTML = ''; return; }
+  bar.style.setProperty('--c', f.color);
+  bar.innerHTML = `<span class="pt-dot"></span>
+    <span class="df-text">Showing only <strong>${esc(f.project)}</strong>${f.customer ? ` <span class="muted">${esc(f.customer)}</span>` : ''}</span>
+    <button type="button" class="chip" data-clear-filter title="Show all projects (Esc)">Show all ✕</button>`;
 }
 
 function timedEntries() {
   return (state.day ? state.day.entries : []).filter(e => e.start && e.end);
 }
 
+function renderDayProjects() {
+  const box = $('#day-projects');
+  const totals = projectTotals([state.day ? state.day.entries : []]);
+  if (!totals.length) { box.innerHTML = ''; box.hidden = true; return; }
+  const sum = totals.reduce((a, p) => a + p.hours, 0) || 1;
+  const f = state.filter;
+  const cls = p => (f ? (p.key === f.key ? ' active' : ' dim') : '');
+  box.hidden = false;
+  box.innerHTML = `<div class="ptotals-bar">${totals.map(p =>
+    `<span class="${cls(p).trim()}" style="--c:${p.color};flex-grow:${p.hours}" title="${esc(`${p.project} · ${fmtHours(p.hours)} h`)}"></span>`).join('')}</div>
+    <ul class="ptotals">${totals.map(p => `<li class="${cls(p).trim()}" style="--c:${p.color}">
+      <button type="button" data-project="${esc(p.key)}" aria-pressed="${f && p.key === f.key ? 'true' : 'false'}"
+        title="${f && p.key === f.key ? 'Show all projects' : 'Show only this project'}">
+        <span class="pt-dot"></span>
+        <span class="pt-name"><span class="pt-project">${esc(p.project)}</span>${p.customer ? `<span class="pt-customer">${esc(p.customer)}</span>` : ''}</span>
+        <span class="pt-share">${Math.round((p.hours / sum) * 100)}%</span>
+        <span class="pt-hours">${fmtHours(p.hours)}</span>
+      </button>
+    </li>`).join('')}</ul>`;
+}
+
 function renderDay() {
   const day = state.day;
   renderDayHeader(day.date, day);
   renderTimeline();
+  renderDayProjects();
   const list = $('#entries');
   if (!day.entries.length) {
     renderDayEmpty('No entries yet', 'Fill in the form to log your first block of time for this day.');
@@ -256,17 +341,21 @@ function renderDay() {
     return;
   }
   const parts = [];
+  const f = state.filter;
   let prev = null;
   for (const e of day.entries) {
     let overlap = false;
+    const shown = !f || projectKey(e) === f.key;
     if (prev && prev.end && e.start) {
       const gap = toMinutes(e.start) - toMinutes(prev.end);
-      if (gap > 0) {
+      // Gaps are between all entries, so they are hidden while one project is filtered.
+      if (gap > 0 && !f) {
         parts.push(`<li class="gap"><span>Gap ${prev.end}–${e.start} · ${fmtDur(gap)}</span>
           <button type="button" class="chip" data-fill="${prev.end}-${e.start}">Fill this gap</button></li>`);
       } else if (gap < 0) overlap = true;
     }
-    const color = colorFor(e.project);
+    if (!shown) { if (e.end) prev = e; continue; }
+    const color = colorFor(e);
     const time = e.start
       ? `${e.start}<br><span class="to">${e.end}</span>`
       : '<span class="to">no time</span>';
@@ -282,7 +371,9 @@ function renderDay() {
     </li>`);
     if (e.end) prev = e;
   }
-  list.innerHTML = parts.join('');
+  list.innerHTML = parts.length ? parts.join('')
+    : `<li class="empty"><strong>Nothing for ${esc(f.project)} on this day</strong>
+        <button type="button" class="chip" data-clear-filter>Show all projects</button></li>`;
 }
 
 function renderTimeline() {
@@ -301,7 +392,8 @@ function renderTimeline() {
   let blocks = '';
   for (const e of entries) {
     const s = toMinutes(e.start), en = toMinutes(e.end);
-    blocks += `<div class="block" style="--c:${colorFor(e.project)};left:${pct(s)}%;width:${Math.max(pct(en) - pct(s), 0.4)}%" title="${esc(`${e.start}–${e.end} ${e.project}`)}"></div>`;
+    const dim = state.filter && projectKey(e) !== state.filter.key ? ' dim' : '';
+    blocks += `<div class="block${dim}" style="--c:${colorFor(e)};left:${pct(s)}%;width:${Math.max(pct(en) - pct(s), 0.4)}%" title="${esc(`${e.start}–${e.end} ${e.project}`)}"></div>`;
   }
   if (draft) {
     const s = toMinutes(draft.start), en = toMinutes(draft.end);
@@ -543,6 +635,7 @@ async function saveEntry(ev) {
     setJiraStatus('', '');
     state.jiraRecent = null;
     state.preview = null;
+    if (state.filter && state.filter.key !== String(body.project_id)) state.filter = null;
     await loadDay();
     loadProjects();
     refreshReminder(true);
@@ -560,7 +653,7 @@ async function saveEntry(ev) {
 
 async function loadWeek() {
   const seq = ++state.seq.week;
-  $('#week-grid').innerHTML = '<div class="skeleton" style="grid-column:1/-1;height:220px"></div>';
+  $('#week-grid').innerHTML = '<div class="skeleton" style="height:220px"></div>';
   try {
     const data = await api(`/api/week?date=${state.date}`);
     if (seq !== state.seq.week) return;
@@ -568,8 +661,31 @@ async function loadWeek() {
     renderWeek();
   } catch (e) {
     if (seq !== state.seq.week) return;
-    $('#week-grid').innerHTML = `<div class="empty" style="grid-column:1/-1"><strong>Could not load the week</strong>${esc(e.message)}</div>`;
+    $('#week-grid').innerHTML = `<div class="empty"><strong>Could not load the week</strong>${esc(e.message)}</div>`;
   }
+}
+
+/** Tooltip for one project on one day: header line, then its entries (the day view has the full details). */
+function weekCellTip(p, d, hours, entries) {
+  const head = `${p.project}${p.customer ? ` · ${p.customer}` : ''} · ${longDate(d.date, { weekday: 'short', day: 'numeric', month: 'short' })} · ${fmtHours(hours)} h`;
+  const MAX = 8;
+  const lines = entries.slice(0, MAX).map(e => {
+    const when = e.start ? `${e.start}–${e.end}` : `${fmtHours(e.hours)} h`;
+    const desc = e.jira_key ? e.description.replace(new RegExp(`^${e.jira_key}\\s*`, 'i'), '') : e.description;
+    return `${when}  ${e.jira_key ? `${e.jira_key} ` : ''}${trunc(desc, 60)}`;
+  });
+  if (entries.length > MAX) lines.push(`… and ${entries.length - MAX} more`);
+  return [head, ...lines].join('\n');
+}
+
+/** Tooltip for a day's Booked cell: total, first start to last end, entry count. */
+function weekDayTip(d) {
+  if (!d.entries.length) return 'Nothing booked';
+  const timed = d.entries.filter(e => e.start && e.end);
+  const span = timed.length
+    ? ` · ${fromMinutes(Math.min(...timed.map(e => toMinutes(e.start))))}–${fromMinutes(Math.max(...timed.map(e => toMinutes(e.end))))}`
+    : '';
+  return `Booked ${fmtHours(d.total_hours)} h${span} · ${d.entries.length} ${d.entries.length === 1 ? 'entry' : 'entries'}`;
 }
 
 function renderWeek() {
@@ -580,23 +696,47 @@ function renderWeek() {
   const weeksAgo = Math.round((fromISO(thisMonday) - f) / (7 * 86400000));
   $('#week-sub').textContent = weeksAgo === 0 ? 'This week' : weeksAgo === 1 ? 'Last week' : weeksAgo > 0 ? `${weeksAgo} weeks ago` : `In ${-weeksAgo} weeks`;
   $('#week-total').textContent = fmtHours(w.total_hours);
-  const maxH = Math.max(8, ...w.days.map(d => d.total_hours));
+
   const today = todayISO();
-  $('#week-grid').innerHTML = w.days.map((d, i) => {
-    const entries = d.entries.map(e => `<div class="wentry" style="--c:${colorFor(e.project)}">
-      <div class="wt">${e.start ? `${e.start}–${e.end}` : fmtHours(e.hours)}</div>
-      <div class="wp">${esc(e.project)}</div>
-      <div class="wd">${esc(e.description)}</div></div>`).join('');
-    return `<div class="wday${d.date === today ? ' today' : ''}${i >= 5 ? ' weekend' : ''}">
-      <button type="button" class="wday-head" data-day="${d.date}" title="Open this day">
-        <span><span class="wday-name">${fromISO(d.date).toLocaleDateString(undefined, { weekday: 'short' })}</span>
-        <span class="wday-date">${fromISO(d.date).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</span></span>
-        <span class="wday-total">${d.total_hours ? fmtHours(d.total_hours) : '–'}</span>
-      </button>
-      <div class="wbar"><span style="width:${(d.total_hours / maxH) * 100}%"></span></div>
-      ${entries || '<div class="muted small">No entries</div>'}
-    </div>`;
+  const maxH = Math.max(8, ...w.days.map(d => d.total_hours));
+  const totals = projectTotals(w.days.map(d => d.entries));
+  const dayCls = (d, i) => `${d.date === today ? ' today' : ''}${i >= 5 ? ' weekend' : ''}`;
+  const dash = '<span class="muted">–</span>';
+
+  const headDays = w.days.map((d, i) => `<th scope="col" class="num day-col${dayCls(d, i)}">
+    <button type="button" class="wk-day" data-day="${d.date}" title="Open ${esc(longDate(d.date))}">
+      <span class="wk-name">${esc(fromISO(d.date).toLocaleDateString(undefined, { weekday: 'short' }))}</span>
+      <span class="wk-date">${esc(fromISO(d.date).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }))}</span>
+    </button></th>`).join('');
+
+  const booked = w.days.map((d, i) => {
+    const missing = d.date < today && i < 5 && !d.total_hours;
+    const bar = projectTotals([d.entries]).map(p =>
+      `<span style="--c:${p.color};flex-grow:${p.hours}" title="${esc(`${p.project} · ${fmtHours(p.hours)} h`)}"></span>`).join('');
+    return `<td class="num${dayCls(d, i)}${missing ? ' missing' : ''}" data-day="${d.date}" title="${esc(weekDayTip(d))}">
+      ${d.total_hours ? fmtHours(d.total_hours) : '–'}
+      <div class="wbar"><div style="width:${(d.total_hours / maxH) * 100}%">${bar}</div></div></td>`;
   }).join('');
+
+  const rows = totals.length ? totals.map(p => `<tr style="--c:${p.color}">
+    <th scope="row"><span class="pt-dot"></span><span class="pt-name"><span class="pt-project">${esc(p.project)}</span>${p.customer ? `<span class="pt-customer">${esc(p.customer)}</span>` : ''}</span></th>
+    ${p.perDay.map((h, i) => {
+      const d = w.days[i];
+      return h
+        ? `<td class="num has${dayCls(d, i)}" data-day="${d.date}" data-project="${esc(p.key)}" title="${esc(`${weekCellTip(p, d, h, p.perDayEntries[i])}\n\nClick to open this day for this project only`)}">${fmtHours(h)}</td>`
+        : `<td class="num${dayCls(d, i)}">${dash}</td>`;
+    }).join('')}
+    <td class="num total-col">${fmtHours(p.hours)}</td></tr>`).join('')
+    : '<tr><td colspan="9" class="muted wk-empty">Nothing booked this week</td></tr>';
+
+  $('#week-grid').innerHTML = `<div class="table-scroll"><table class="ptable wtable">
+    <colgroup><col class="c-proj"><col class="c-day" span="7"><col class="c-total"></colgroup>
+    <thead>
+      <tr><th scope="col">Project</th>${headDays}<th scope="col" class="num total-col">Week</th></tr>
+      <tr class="wk-booked"><th scope="row">Booked</th>${booked}<td class="num total-col">${fmtHours(w.total_hours)}</td></tr>
+    </thead>
+    <tbody>${rows}</tbody>
+  </table></div>`;
 }
 
 /* ---------------- settings ---------------- */
@@ -760,6 +900,15 @@ function bind() {
     if (!e.target.closest('#jira-field')) toggleJiraMenu(false);
   });
 
+  $('#view-day').addEventListener('click', e => {
+    if (e.target.closest('[data-clear-filter]')) { setFilter(null); return; }
+    const row = e.target.closest('#day-projects [data-project]');
+    if (row) {
+      const key = row.dataset.project;
+      const entry = state.day && state.day.entries.find(x => projectKey(x) === key);
+      setFilter(state.filter && state.filter.key === key ? null : entry ? filterFromEntry(entry) : null);
+    }
+  });
   $('#entries').addEventListener('click', e => {
     const b = e.target.closest('[data-fill]');
     if (!b) return;
@@ -772,7 +921,16 @@ function bind() {
   });
   $('#week-grid').addEventListener('click', e => {
     const b = e.target.closest('[data-day]');
-    if (b) { setDate(b.dataset.day); switchView('day'); }
+    if (!b) return;
+    // A project cell opens the day filtered to that project; a day header or Booked cell shows all projects.
+    let filter = null;
+    if (b.dataset.project) {
+      const entry = state.week.days.flatMap(d => d.entries).find(x => projectKey(x) === b.dataset.project);
+      if (entry) filter = filterFromEntry(entry);
+    }
+    state.filter = filter;
+    setDate(b.dataset.day);
+    switchView('day');
   });
 
   $('#entry-form').addEventListener('submit', saveEntry);
@@ -789,6 +947,8 @@ function bind() {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && state.view === 'day') { e.preventDefault(); saveEntry(); return; }
     if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
     if (state.view === 'settings') return;
+    if (e.key === 'Escape' && !$('#jira-menu').classList.contains('hidden')) { toggleJiraMenu(false); return; }
+    if (e.key === 'Escape' && state.view === 'day' && state.filter) { setFilter(null); return; }
     if (e.key === 'ArrowLeft') step(-1);
     else if (e.key === 'ArrowRight') step(1);
     else if (e.key === 't' || e.key === 'T') setDate(todayISO());

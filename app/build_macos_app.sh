@@ -83,8 +83,8 @@ cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Synk</string>
   <key>CFBundleDisplayName</key><string>Synk</string>
   <key>CFBundleIdentifier</key><string>local.synk.app</string>
-  <key>CFBundleVersion</key><string>1.0</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1.1</string>
+  <key>CFBundleShortVersionString</key><string>1.1</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>Synk</string>
   <key>CFBundleIconFile</key><string>Synk</string>

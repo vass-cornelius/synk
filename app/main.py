@@ -127,8 +127,8 @@ def main() -> None:
             print("Another Synk instance seems to be running but isn't responding.")
             sys.exit(1)
 
-    service = SynkService()
-    reminder = Reminder(service, AppState())
+    service = SynkService(app_state=AppState())
+    reminder = Reminder(service, service.app_state)
     server = SynkServer(service, reminder, port=args.port)
     server.start()
     if lock is not None:
