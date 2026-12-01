@@ -17,7 +17,7 @@ from rich.prompt import Prompt, Confirm
 from rich.text import Text
 from rich.table import Table
 
-from logic import TimeTracker, SynkError, parse_and_validate_time_input
+from logic import TimeTracker, SynkError, parse_and_validate_time_input, format_hours
 
 # --- WORKFLOW STEP FUNCTIONS ---
 def display_daily_entries(console, activities):
@@ -59,8 +59,25 @@ def display_daily_entries(console, activities):
     console.print(f"\n[bold]Total time booked: {total_hours:02d}:{total_minutes:02d}[/bold]")
 
 
-def ask_for_project(console, assigned_projects, default_project):
+def project_hours_note(hours, day_label):
+    """Returns ' (planned today: 4:00 / booked today: 1:30)' for a project, or '' if it has neither."""
+    if not hours or not (hours.get('planned') or hours.get('booked')):
+        return ""
+    return (f" [grey53](planned {day_label}: {format_hours(hours.get('planned', 0))}"
+            f" / booked {day_label}: {format_hours(hours.get('booked', 0))})[/grey53]")
+
+def fetch_day_hours(console, tracker, work_date, daily_entries):
+    """Planned vs booked hours per project; planning is optional, so errors only warn."""
+    try:
+        with console.status("[yellow]Fetching planning...[/yellow]"):
+            return tracker.get_day_hours_by_project(work_date, daily_entries)
+    except SynkError as e:
+        console.print(f"  [yellow]Could not load Moco planning, showing projects without it: {e}[/yellow]")
+        return {}
+
+def ask_for_project(console, assigned_projects, default_project, day_hours=None, day_label="today"):
     """Asks the user to select a project from a list."""
+    day_hours = day_hours or {}
 
     project_prompt = Text("\n▶️ ", style="cyan", end="")
     project_prompt.append("What project did you work on?", style="bold")
@@ -77,7 +94,7 @@ def ask_for_project(console, assigned_projects, default_project):
         # Add a newline if the customer is different from the last one
         if last_customer is not None and customer != last_customer:
             console.print(f"-")
-        console.print(f"  [magenta][{i+1:>2}][/magenta] {customer} / {p['name']}")
+        console.print(f"  [magenta][{i+1:>2}][/magenta] {customer} / {p['name']}{project_hours_note(day_hours.get(p['id']), day_label)}")
         last_customer = customer
     
     while True:
@@ -402,9 +419,12 @@ def main_loop(console: Console, config):
             console.print("\n[bold red]❌ No assigned projects with active tasks were found.[/bold red]")
             break
 
+        day_label = "today" if work_date == date.today() else f"on {work_date.strftime('%a %d %b')}"
+
         for step in config["question_order"]:
             if step == "project":
-                entry_data["selected_project"] = ask_for_project(console, assigned_projects, default_project)
+                day_hours = fetch_day_hours(console, tracker, work_date, daily_entries)
+                entry_data["selected_project"] = ask_for_project(console, assigned_projects, default_project, day_hours, day_label)
             elif step == "task":
                 if "selected_project" not in entry_data: console.print("[red]Error: Project must be selected before task.[/red]"); break
                 tasks, default_task = tracker.get_task_choices(entry_data["selected_project"])

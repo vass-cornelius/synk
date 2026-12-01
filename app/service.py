@@ -1,9 +1,9 @@
 """
 Service layer for the Synk desktop app.
 
-This module wraps the unchanged CLI modules (``logic.py`` and ``track_time.py``)
+This module wraps the CLI modules (``logic.py`` and ``track_time.py``)
 and exposes plain-dict results that the HTTP API hands to the web UI.
-Nothing in the original sources is modified; we only import and call them.
+Business logic lives in those modules; this layer only imports and calls them.
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from logic import (  # noqa: E402  (original business logic, reused as-is)
     TimeTracker,
     moco_get,
     parse_and_validate_time_input,
+    planned_hours_by_day,
 )
 
 ENV_PATH = ROOT_DIR / ".env"
@@ -348,16 +349,52 @@ class SynkService:
 
     # -- entries ------------------------------------------------------------
 
+    def _planning(self, tracker: TimeTracker, start: date, end: date) -> Dict[str, Any]:
+        """Planned hours per project for start..end, one value per day.
+
+        Planning is optional: if Moco refuses or fails, the error is returned
+        so the UI can still show the booked hours.
+        """
+        try:
+            raw = tracker.get_planning_entries(start, end)
+        except Exception as e:  # SynkError, network errors, unexpected payloads
+            return {"projects": [], "error": str(e)}
+        per_day = planned_hours_by_day(raw, start, end)
+        days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+        names: Dict[int, Dict[str, Any]] = {}
+        for entry in raw:
+            project = entry.get("project") or {}
+            if project.get("id") is not None:
+                names.setdefault(project["id"], project)
+        projects = []
+        for pid in sorted({p for hours in per_day.values() for p in hours}):
+            per = [round(per_day.get(d, {}).get(pid, 0), 4) for d in days]
+            info = names.get(pid, {})
+            projects.append({
+                "project_id": pid,
+                "project": info.get("name", "N/A"),
+                "customer": info.get("customer_name"),
+                "hours": round(sum(per), 4),
+                "per_day": per,
+            })
+        self.colors.assign(projects)
+        return {"projects": projects, "error": None}
+
     def day(self, day: date) -> Dict[str, Any]:
         tracker = self._require()
         activities = tracker.get_daily_entries(day)
         last = max(activities, key=lambda a: a.get("id", 0)) if activities else None
         entries = [format_activity(a) for a in activities]
         self.colors.assign(entries)
+        planning = self._planning(tracker, day, day)
+        planned = [{k: v for k, v in p.items() if k != "per_day"} for p in planning["projects"]]
         return {
             "date": day.isoformat(),
             "entries": entries,
             "total_hours": round(sum(e["hours"] for e in entries), 4),
+            "planned": planned,
+            "planned_total": round(sum(p["hours"] for p in planned), 4),
+            "planning_error": planning["error"],
             "last_end": tracker.get_start_time_suggestion(last),
         }
 
@@ -370,6 +407,7 @@ class SynkService:
         by_day: Dict[str, List[Dict[str, Any]]] = {}
         for activity in activities:
             by_day.setdefault(activity.get("date"), []).append(activity)
+        planning = self._planning(tracker, monday, sunday)
         days = []
         for i in range(7):
             current = (monday + timedelta(days=i)).isoformat()
@@ -380,9 +418,13 @@ class SynkService:
                 "date": current,
                 "entries": entries,
                 "total_hours": round(sum(e["hours"] for e in entries), 4),
+                "planned_hours": round(sum(p["per_day"][i] for p in planning["projects"]), 4),
             })
         return {"from": monday.isoformat(), "to": sunday.isoformat(), "days": days,
-                "total_hours": round(sum(d["total_hours"] for d in days), 4)}
+                "total_hours": round(sum(d["total_hours"] for d in days), 4),
+                "planned": planning["projects"],
+                "planned_total": round(sum(p["hours"] for p in planning["projects"]), 4),
+                "planning_error": planning["error"]}
 
     # -- projects & tasks ---------------------------------------------------
 

@@ -50,6 +50,45 @@ def search_jira_issues(jql, jira_server, auth, max_results=5):
         print(f"[bold yellow]⚠️ JIRA Search Warning:[/bold yellow] {e}")
         return []
 
+def format_hours(hours: float) -> str:
+    """Formats decimal hours as H:MM, e.g. 1.5 -> "1:30"."""
+    minutes = int(round((hours or 0) * 60))
+    return f"{minutes // 60}:{minutes % 60:02d}"
+
+def planned_hours_by_day(entries: List[Dict[str, Any]], start: date, end: date) -> Dict[date, Dict[int, float]]:
+    """
+    Spreads Moco planning entries over the days they cover: {day: {project_id: hours}}.
+    An entry adds `hours_per_day` to every weekday (Mon-Fri) from starts_on to ends_on that
+    falls within start..end; an entry that covers only weekend days counts on those days.
+    Entries planned on a deal instead of a project are skipped, since time can't be booked on them.
+    """
+    out: Dict[date, Dict[int, float]] = {}
+    for entry in entries:
+        project_id = (entry.get('project') or {}).get('id')
+        try:
+            first = date.fromisoformat(entry['starts_on'])
+            last = date.fromisoformat(entry['ends_on'])
+            hours = float(entry.get('hours_per_day') or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if project_id is None or hours <= 0:
+            continue
+        covered = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+        for day in [d for d in covered if d.weekday() < 5] or covered:
+            if start <= day <= end:
+                per_project = out.setdefault(day, {})
+                per_project[project_id] = per_project.get(project_id, 0) + hours
+    return out
+
+def booked_hours_by_project(activities: List[Dict[str, Any]]) -> Dict[int, float]:
+    """Sums the hours of Moco activities per project id."""
+    out: Dict[int, float] = {}
+    for activity in activities:
+        project_id = (activity.get('project') or {}).get('id')
+        if project_id is not None:
+            out[project_id] = out.get(project_id, 0) + (activity.get('hours') or 0)
+    return out
+
 def parse_and_validate_time_input(time_str: str) -> Optional[str]:
     """
     Parses and validates a time string in (h)hmm format.
@@ -104,6 +143,28 @@ class TimeTracker:
 
         activities.sort(key=get_sort_key)
         return activities
+
+    PLANNING_PAGE_SIZE = 100  # Moco's default page size
+    PLANNING_MAX_PAGES = 20
+
+    def get_planning_entries(self, start: date, end: date) -> List[Dict[str, Any]]:
+        """Fetches the user's planning entries that overlap start..end (all pages)."""
+        entries: List[Dict[str, Any]] = []
+        params = {'user_id': self.moco_user_id, 'period': f"{start.isoformat()}:{end.isoformat()}"}
+        for page in range(1, self.PLANNING_MAX_PAGES + 1):
+            batch = moco_get(self.moco_session, self.moco_subdomain, "planning_entries",
+                             params={**params, 'page': page}) or []
+            entries.extend(batch)
+            if len(batch) < self.PLANNING_PAGE_SIZE:
+                break
+        return entries
+
+    def get_day_hours_by_project(self, work_date: date, activities: List[Dict[str, Any]]) -> Dict[int, Dict[str, float]]:
+        """Planned (from Moco planning) and booked hours per project id for one day."""
+        planned = planned_hours_by_day(self.get_planning_entries(work_date, work_date), work_date, work_date).get(work_date, {})
+        booked = booked_hours_by_project(activities)
+        return {pid: {'planned': planned.get(pid, 0), 'booked': booked.get(pid, 0)}
+                for pid in set(planned) | set(booked)}
 
     def get_project_choices(self, work_date: date, last_activity: Optional[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
         """

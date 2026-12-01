@@ -128,6 +128,57 @@ def test_day_and_week_entries_carry_project_color(service):
     assert week["days"][0]["entries"][0]["color"] == day_color
 
 
+def _route(responses):
+    """Mocked Moco session.get that answers per endpoint (the URL ends with the endpoint)."""
+    def get(url, params=None):
+        resp = MagicMock()
+        endpoint = url.rsplit("/api/v1/", 1)[1]
+        value = responses[endpoint]
+        if isinstance(value, Exception):
+            resp.raise_for_status.side_effect = value
+        else:
+            resp.json.return_value = value
+        return resp
+    return get
+
+
+PLANNING = [
+    {"project": {"id": 5, "name": "P", "customer_name": "ACME"}, "starts_on": "2026-11-30", "ends_on": "2026-12-02", "hours_per_day": 4},
+    {"project": {"id": 6, "name": "Q", "customer_name": "Other"}, "starts_on": "2026-12-01", "ends_on": "2026-12-01", "hours_per_day": 2},
+]
+ACTIVITIES = [{"id": 1, "date": "2026-12-01", "hours": 1.5, "description": "A (0900-1030)", "project": {"id": 5, "name": "P"}}]
+
+
+def test_day_includes_planned_hours_per_project(service):
+    service.tracker.moco_session.get.side_effect = _route({"activities": ACTIVITIES, "planning_entries": PLANNING})
+    day = service.day(date(2026, 12, 1))
+    planned = {p["project_id"]: p for p in day["planned"]}
+    assert planned[5]["hours"] == 4 and planned[6]["hours"] == 2
+    assert planned[6]["project"] == "Q" and planned[6]["customer"] == "Other"
+    assert planned[5]["color"] == day["entries"][0]["color"]  # same project, same color
+    assert day["planned_total"] == 6 and day["total_hours"] == 1.5
+    assert day["planning_error"] is None
+
+
+def test_week_includes_planned_hours(service):
+    service.tracker.moco_session.get.side_effect = _route({"activities": ACTIVITIES, "planning_entries": PLANNING})
+    week = service.week(date(2026, 12, 1))
+    planned = {p["project_id"]: p for p in week["planned"]}
+    assert planned[5]["per_day"] == [4, 4, 4, 0, 0, 0, 0] and planned[5]["hours"] == 12
+    assert [d["planned_hours"] for d in week["days"]][:3] == [4, 6, 4]
+    assert week["planned_total"] == 14 and week["total_hours"] == 1.5
+
+
+def test_planning_failure_keeps_booked_hours(service):
+    import requests
+    service.tracker.moco_session.get.side_effect = _route({
+        "activities": ACTIVITIES, "planning_entries": requests.exceptions.HTTPError("403 Forbidden")})
+    day = service.day(date(2026, 12, 1))
+    assert day["total_hours"] == 1.5 and day["planned"] == [] and "403" in day["planning_error"]
+    week = service.week(date(2026, 12, 1))
+    assert week["planned_total"] == 0 and "403" in week["planning_error"]
+
+
 def test_duration_applies_rounding_and_rules(service):
     service._project_by_id[1] = PROJECT
     r = service.duration("900", "10:08", project_id=1, day=date(2026, 11, 30), jira_key="proj-1", comment="Work")

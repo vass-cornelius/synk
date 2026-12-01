@@ -167,3 +167,60 @@ def test_get_last_activity_returns_none_when_no_activities(mock_moco_get, tracke
     result = tracker.get_last_activity(date(2023, 1, 1))
     assert result is None
     mock_moco_get.assert_called_once()
+
+# --- Planning (planned vs booked hours) ---
+
+from logic import planned_hours_by_day, booked_hours_by_project, format_hours
+import track_time
+
+
+def _plan(pid, starts, ends, hours, **extra):
+    return {"project": {"id": pid, "name": f"P{pid}"} if pid else None,
+            "starts_on": starts, "ends_on": ends, "hours_per_day": hours, **extra}
+
+
+def test_planned_hours_spread_over_weekdays_and_clipped():
+    entries = [
+        _plan(1, "2026-11-27", "2026-12-01", 4),   # Fri..Tue: weekend skipped
+        _plan(1, "2026-11-30", "2026-11-30", 2),   # adds up with the entry above
+        _plan(2, "2026-11-28", "2026-11-28", 3),   # Saturday only: counts on Saturday
+        _plan(None, "2026-11-30", "2026-11-30", 8, deal={"id": 9}),  # deal: skipped
+        {"project": {"id": 3}},                    # malformed: skipped
+    ]
+    out = planned_hours_by_day(entries, date(2026, 11, 28), date(2026, 12, 1))
+    assert out == {
+        date(2026, 11, 28): {2: 3.0},
+        date(2026, 11, 30): {1: 6.0},
+        date(2026, 12, 1): {1: 4.0},
+    }
+
+
+def test_booked_hours_by_project_and_format_hours():
+    acts = [{"project": {"id": 1}, "hours": 1.5}, {"project": {"id": 1}, "hours": 0.25}, {"project": {}, "hours": 3}]
+    assert booked_hours_by_project(acts) == {1: 1.75}
+    assert format_hours(1.75) == "1:45" and format_hours(0) == "0:00" and format_hours(10.5) == "10:30"
+
+
+def test_get_planning_entries_reads_all_pages(tracker):
+    pages = [[_plan(1, "2026-12-01", "2026-12-01", 1)] * 100, [_plan(2, "2026-12-01", "2026-12-01", 1)]]
+    with patch("logic.moco_get", side_effect=pages) as moco_get:
+        entries = tracker.get_planning_entries(date(2026, 12, 1), date(2026, 12, 7))
+    assert len(entries) == 101
+    first, second = (c.kwargs["params"] for c in moco_get.call_args_list)
+    assert first == {"user_id": 123, "period": "2026-12-01:2026-12-07", "page": 1}
+    assert second["page"] == 2
+
+
+def test_get_day_hours_by_project(tracker):
+    with patch("logic.moco_get", return_value=[_plan(1, "2026-12-01", "2026-12-01", 4), _plan(2, "2026-12-01", "2026-12-01", 2)]):
+        hours = tracker.get_day_hours_by_project(date(2026, 12, 1), [{"project": {"id": 1}, "hours": 1.5},
+                                                                     {"project": {"id": 3}, "hours": 1}])
+    assert hours == {1: {"planned": 4.0, "booked": 1.5}, 2: {"planned": 2.0, "booked": 0},
+                     3: {"planned": 0, "booked": 1}}
+
+
+def test_project_hours_note():
+    assert track_time.project_hours_note(None, "today") == ""
+    assert track_time.project_hours_note({"planned": 0, "booked": 0}, "today") == ""
+    note = track_time.project_hours_note({"planned": 4, "booked": 1.5}, "today")
+    assert "planned today: 4:00 / booked today: 1:30" in note
