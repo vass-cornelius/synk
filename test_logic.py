@@ -76,6 +76,27 @@ def test_parse_and_validate_time_input(time_input, expected_output):
     assert parse_and_validate_time_input(time_input) == expected_output
 
 
+@pytest.mark.parametrize("date_input, expected", [
+    ("", date(2026, 12, 1)),             # empty -> today
+    ("  ", date(2026, 12, 1)),
+    ("-1", date(2026, 11, 30)),          # yesterday
+    ("-2", date(2026, 11, 29)),
+    ("-7", date(2026, 11, 24)),          # max days back
+    (" -3 ", date(2026, 11, 28)),
+    ("2026-10-05", date(2026, 10, 5)),   # ISO date still works
+    ("-0", None),
+    ("-8", None),                        # beyond the limit
+    ("1", None),
+    ("-", None),
+    ("--1", None),
+    ("2026-13-01", None),
+    ("yesterday", None),
+])
+def test_parse_work_date_input(date_input, expected):
+    from logic import parse_work_date_input
+    assert parse_work_date_input(date_input, today=date(2026, 12, 1)) == expected
+
+
 def test_calculate_duration_from_end_time(tracker):
     """Tests duration calculation when an end time is provided."""
     end_time, duration = tracker.calculate_duration("09:00", "1030")
