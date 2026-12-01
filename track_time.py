@@ -17,7 +17,7 @@ from rich.prompt import Prompt, Confirm
 from rich.text import Text
 from rich.table import Table
 
-from logic import TimeTracker, SynkError, parse_and_validate_time_input, format_hours, split_planned_projects
+from logic import TimeTracker, SynkError, parse_and_validate_time_input, format_hours, split_planned_projects, over_plan_hours
 
 # --- WORKFLOW STEP FUNCTIONS ---
 def display_daily_entries(console, activities):
@@ -84,6 +84,16 @@ def hide_unplanned_projects(console, tracker, work_date, projects, default_proje
         console.print(f"  [yellow]Could not load Moco planning, showing all projects: {e}[/yellow]")
         return projects, default_project
     return split_planned_projects(projects, default_project, planned_ids)
+
+def over_plan_note(project, duration_hours, day_hours, day_label):
+    """A gentle note if this entry books more on the project than planned for the day, else ''."""
+    hours = day_hours.get(project['id']) or {}
+    over = over_plan_hours(hours.get('planned', 0), hours.get('booked', 0), duration_hours)
+    if not over:
+        return ""
+    total = hours.get('booked', 0) + duration_hours
+    return (f"💡 [yellow]This brings {project['name']} to {format_hours(total)} {day_label}, "
+            f"{format_hours(over)} more than the {format_hours(hours['planned'])} planned.[/yellow]")
 
 def ask_for_project(console, assigned_projects, default_project, day_hours=None, day_label="today",
                     all_projects=None, all_default=None):
@@ -256,9 +266,16 @@ def ask_for_time(console, tracker, last_activity, project: dict = None):
     return start_time_str, end_time_str, duration_hours
 
 # --- SETUP AND VERIFICATION ---
-def env_flag(name):
-    """True if the environment variable is set to true/yes/on/1."""
-    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+def parse_flag(value, default=False):
+    """Reads a true/false setting: true/yes/on/1 or false/no/off/0; empty or missing gives the default."""
+    value = (value or "").strip().lower()
+    if not value:
+        return default
+    return value in ("1", "true", "yes", "on")
+
+def env_flag(name, default=False):
+    """parse_flag() for an environment variable."""
+    return parse_flag(os.getenv(name), default)
 
 def setup_clients(console, is_preview=False):
     """Load environment variables, verify credentials, and initialize API clients."""
@@ -269,7 +286,8 @@ def setup_clients(console, is_preview=False):
         "question_order": os.getenv("QUESTION_ORDER", "project,task,jira,comment,time").split(','),
         "default_task_name": os.getenv("DEFAULT_TASK_NAME"),
         "task_filter_regex": os.getenv("TASK_FILTER_REGEX"),
-        "hide_unplanned_projects": env_flag("HIDE_UNPLANNED_PROJECTS"),
+        "hide_unplanned_projects": env_flag("HIDE_UNPLANNED_PROJECTS", default=True),
+        "warn_over_plan": env_flag("WARN_OVER_PLAN", default=True),
         "jira_instances": {},
     }
 
@@ -448,6 +466,7 @@ def main_loop(console: Console, config):
         if config.get("hide_unplanned_projects"):
             assigned_projects, default_project = hide_unplanned_projects(console, tracker, work_date, all_projects, all_default)
 
+        day_hours = {}
         for step in config["question_order"]:
             if step == "project":
                 day_hours = fetch_day_hours(console, tracker, work_date, daily_entries)
@@ -501,6 +520,10 @@ def main_loop(console: Console, config):
         summary_text.append(f"Description: {description}", style="white")
         
         console.print(Panel(summary_text, title="[bold blue]Summary[/bold blue]", border_style="blue", expand=False))
+        if config.get("warn_over_plan"):
+            note = over_plan_note(entry_data['selected_project'], entry_data.get('duration_hours', 0), day_hours, day_label)
+            if note:
+                console.print(note)
 
         if Confirm.ask("\n[bold]💾 Save this entry?[/bold]", default=True):
             with console.status("[yellow]Saving...[/yellow]"):

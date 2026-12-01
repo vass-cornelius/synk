@@ -298,7 +298,7 @@ def test_save_settings_keeps_secrets_comments_and_unknown_keys(service, monkeypa
                   "token": "", "keys": "proj,ops"}],
         "default_task_name": r"^CH:\s*Main", "task_filter_regex": "", "min_duration_minutes": "15",
         "max_duration_minutes": "", "duration_rounding_increment": "0,25", "project_duration_rules": rules,
-        "hide_unplanned_projects": True,
+        "hide_unplanned_projects": True, "warn_over_plan": False,
     })
     text = service.env_path.read_text()
     assert '# old: MOCO_API_KEY="ancient"' in text
@@ -313,8 +313,18 @@ def test_save_settings_keeps_secrets_comments_and_unknown_keys(service, monkeypa
     assert json.loads(values["PROJECT_DURATION_RULES"]) == json.loads(rules)
     assert values["HIDE_UNPLANNED_PROJECTS"] == "true"
     assert service.get_settings()["hide_unplanned_projects"] is True
+    assert values["WARN_OVER_PLAN"] == "false"
+    assert service.get_settings()["warn_over_plan"] is False
     assert (service.state_dir / "env.backup").read_text() == ENV_SAMPLE
     assert oct(os.stat(service.env_path).st_mode & 0o777) == "0o600"
+
+
+def test_planning_settings_default_to_on(service):
+    service.env_path.write_text('MOCO_SUBDOMAIN="acme"\n')
+    settings = service.get_settings()
+    assert settings["hide_unplanned_projects"] is True and settings["warn_over_plan"] is True
+    service.config["warn_over_plan"] = True
+    assert service.status()["warn_over_plan"] is True
 
 
 @pytest.mark.parametrize("patch,message", [

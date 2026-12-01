@@ -98,9 +98,17 @@ function withPlanned(totals, planned, nDays) {
   return rows.concat(extra);
 }
 /** "1:30 / 4:00" with the plan part styled; just "1:30" when nothing is planned. */
+function warnOverPlan() { return !!(state.status && state.status.warn_over_plan); }
+/** Mirrors logic.over_plan_hours: how far booked goes over a plan; 0 without a plan. */
+function overPlan(planned, booked) {
+  if (!planned || planned <= 0) return 0;
+  const over = booked - planned;
+  return over > 1e-6 ? over : 0;
+}
 function bookedVsPlanned(booked, planned) {
   if (!planned) return fmtHours(booked);
-  const cls = booked >= planned - 1e-6 ? 'plan met' : 'plan';
+  const cls = warnOverPlan() && overPlan(planned, booked) ? 'plan over'
+    : booked >= planned - 1e-6 ? 'plan met' : 'plan';
   return `${fmtHours(booked)}<span class="${cls}"> / ${fmtHours(planned)}</span>`;
 }
 function planTip(booked, planned) {
@@ -647,7 +655,8 @@ async function runPreview() {
     box.className = 'preview';
     box.innerHTML = `<span class="p-main">${r.start} → ${r.end} · ${fmtHours(r.hours)} h</span>
       <span class="p-desc">${esc(r.description)}</span>
-      ${overlaps.length ? `<span class="p-warn">⚠ Overlaps ${overlaps.map(o => `${o.start}–${o.end}`).join(', ')}</span>` : ''}`;
+      ${overlaps.length ? `<span class="p-warn">⚠ Overlaps ${overlaps.map(o => `${o.start}–${o.end}`).join(', ')}</span>` : ''}
+      ${overPlanHint(r)}`;
   } catch (e) {
     if (seq !== state.seq.preview) return;
     state.preview = null;
@@ -655,6 +664,20 @@ async function runPreview() {
     box.textContent = e.message;
   }
   if (state.day) renderTimeline();
+}
+
+/** A gentle note when the previewed entry books the project above its plan for the shown day. */
+function overPlanHint(r) {
+  const day = state.day;
+  const pid = $('#f-project').value;
+  if (!warnOverPlan() || !day || day.date !== state.date || !pid) return '';
+  const plan = (day.planned || []).find(p => String(p.project_id) === pid);
+  if (!plan) return '';
+  const booked = day.entries.filter(e => String(e.project_id) === pid).reduce((a, e) => a + (e.hours || 0), 0);
+  const over = overPlan(plan.hours, booked + r.hours);
+  if (!over) return '';
+  const when = state.date === todayISO() ? 'today' : `on ${longDate(state.date, { weekday: 'short', day: 'numeric', month: 'short' })}`;
+  return `<span class="p-hint">This brings ${esc(plan.project)} to ${fmtHours(booked + r.hours)} h ${esc(when)}, ${fmtHours(over)} h more than the ${fmtHours(plan.hours)} h planned.</span>`;
 }
 
 /* ---------------- save ---------------- */
@@ -829,6 +852,7 @@ async function loadSettings() {
     $('#s-default-task').value = s.default_task_name;
     $('#s-task-filter').value = s.task_filter_regex;
     $('#s-hide-unplanned').checked = !!s.hide_unplanned_projects;
+    $('#s-warn-over-plan').checked = !!s.warn_over_plan;
     $('#s-min').value = s.min_duration_minutes;
     $('#s-max').value = s.max_duration_minutes;
     $('#s-rounding').value = s.duration_rounding_increment;
@@ -855,6 +879,7 @@ async function saveSettings(ev) {
     default_task_name: $('#s-default-task').value.trim(),
     task_filter_regex: $('#s-task-filter').value.trim(),
     hide_unplanned_projects: $('#s-hide-unplanned').checked,
+    warn_over_plan: $('#s-warn-over-plan').checked,
     min_duration_minutes: $('#s-min').value.trim(),
     max_duration_minutes: $('#s-max').value.trim(),
     duration_rounding_increment: $('#s-rounding').value.trim(),

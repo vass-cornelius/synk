@@ -80,6 +80,16 @@ def planned_hours_by_day(entries: List[Dict[str, Any]], start: date, end: date) 
                 per_project[project_id] = per_project.get(project_id, 0) + hours
     return out
 
+def over_plan_hours(planned: float, booked: float, new_hours: float) -> float:
+    """
+    How far booking new_hours (on top of booked) goes over the hours planned for that day.
+    Returns 0 if it stays within the plan or nothing is planned (unplanned projects never warn).
+    """
+    if not planned or planned <= 0:
+        return 0.0
+    over = (booked or 0) + (new_hours or 0) - planned
+    return over if over > 1e-6 else 0.0
+
 def split_planned_projects(projects: List[Dict[str, Any]], default_project: Optional[Dict[str, Any]],
                            planned_ids: set) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """

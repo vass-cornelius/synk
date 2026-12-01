@@ -269,3 +269,32 @@ def test_env_flag(monkeypatch):
     for value, expected in [("true", True), ("Yes", True), ("1", True), ("false", False), ("", False)]:
         monkeypatch.setenv("SYNK_TEST_FLAG", value)
         assert track_time.env_flag("SYNK_TEST_FLAG") is expected
+
+
+# --- Hint when booking more than planned ---
+
+from logic import over_plan_hours
+
+
+def test_over_plan_hours():
+    assert over_plan_hours(4, 3, 1.5) == 0.5
+    assert over_plan_hours(4, 3, 1) == 0          # exactly the plan
+    assert over_plan_hours(4, 0, 2) == 0          # within the plan
+    assert over_plan_hours(0, 5, 1) == 0          # nothing planned: never warn
+    assert over_plan_hours(None, 5, 1) == 0
+
+
+def test_over_plan_note():
+    project = {"id": 1, "name": "Website"}
+    note = track_time.over_plan_note(project, 1.5, {1: {"planned": 4, "booked": 3}}, "today")
+    assert "This brings Website to 4:30 today, 0:30 more than the 4:00 planned." in note
+    assert track_time.over_plan_note(project, 1, {1: {"planned": 4, "booked": 3}}, "today") == ""
+    assert track_time.over_plan_note(project, 8, {}, "today") == ""
+
+
+def test_planning_flags_default_to_on(monkeypatch):
+    monkeypatch.delenv("SYNK_TEST_FLAG", raising=False)
+    assert track_time.env_flag("SYNK_TEST_FLAG", default=True) is True
+    monkeypatch.setenv("SYNK_TEST_FLAG", "false")
+    assert track_time.env_flag("SYNK_TEST_FLAG", default=True) is False
+    assert track_time.parse_flag("", default=True) is True and track_time.parse_flag("off", default=True) is False

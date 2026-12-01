@@ -293,6 +293,7 @@ input.invalid { border-color: var(--danger); }
 .preview .p-desc { color: var(--muted); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
 .preview.bad { background: var(--danger-weak); color: var(--danger); }
 .preview .p-warn { color: var(--warn); font-size: 12.5px; }
+.preview .p-hint { color: var(--warn); font-size: 12.5px; }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -365,6 +366,7 @@ input.invalid { border-color: var(--danger); }
 /* "booked / planned": the planned part is quieter, and green once the plan is met. */
 .plan { font-weight: normal; color: var(--muted); }
 .plan.met { color: var(--ok); }
+.plan.over { color: var(--warn); }
 
 .table-scroll { overflow-x: auto; }
 .ptable { width: 100%; border-collapse: collapse; font-size: 13px; }

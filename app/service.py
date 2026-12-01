@@ -341,6 +341,7 @@ class SynkService:
             "user": self.user,
             "moco_subdomain": cfg.get("moco_subdomain"),
             "jira_instances": sorted(cfg.get("jira_instances", {}).keys()),
+            "warn_over_plan": bool(cfg.get("warn_over_plan")),
             "rules": {
                 "min_minutes": cfg.get("min_duration_minutes"),
                 "max_minutes": cfg.get("max_duration_minutes"),
@@ -597,7 +598,8 @@ class SynkService:
             } for name in instances],
             "default_task_name": get("DEFAULT_TASK_NAME"),
             "task_filter_regex": get("TASK_FILTER_REGEX"),
-            "hide_unplanned_projects": get("HIDE_UNPLANNED_PROJECTS").strip().lower() in ("1", "true", "yes", "on"),
+            "hide_unplanned_projects": track_time.parse_flag(get("HIDE_UNPLANNED_PROJECTS"), default=True),
+            "warn_over_plan": track_time.parse_flag(get("WARN_OVER_PLAN"), default=True),
             "min_duration_minutes": get("MIN_DURATION_MINUTES"),
             "max_duration_minutes": get("MAX_DURATION_MINUTES"),
             "duration_rounding_increment": get("DURATION_ROUNDING_INCREMENT"),
@@ -651,6 +653,7 @@ class SynkService:
             updates[key] = value
 
         updates["HIDE_UNPLANNED_PROJECTS"] = "true" if data.get("hide_unplanned_projects") else "false"
+        updates["WARN_OVER_PLAN"] = "true" if data.get("warn_over_plan") else "false"
 
         for field, key in (("min_duration_minutes", "MIN_DURATION_MINUTES"), ("max_duration_minutes", "MAX_DURATION_MINUTES")):
             value = text(field)
