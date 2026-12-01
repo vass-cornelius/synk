@@ -31,8 +31,8 @@ Each person installs Synk on their own Mac. It takes about a minute.
    ```bash
    cd ~/synk && ./app/build_macos_app.sh --install
    ```
-   This sets up `./venv` with everything Synk needs, upgrading pip first because old pip versions can't install the app's window library. It then puts `Synk.app` in `~/Applications`.
-4. **Open Synk** with ⌘-Space → *Synk*. On first launch it opens **Settings**: enter your own Moco API key and JIRA token there. If you already use the Synk CLI, the app picks up your existing `.env`.
+   This sets up `./venv` with everything Synk needs, upgrading pip first because old pip versions can't install the app's window library. It then moves `Synk.app` to `~/Applications`, so Spotlight finds only that copy.
+4. **Open Synk** with ⌘-Space → *Synk*. If Spotlight suggests your `synk` folder first, pick *Synk.app* from the list a couple of times: Spotlight puts what you open most often on top. On first launch it opens **Settings**: enter your own Moco API key and JIRA token there. If you already use the Synk CLI, the app picks up your existing `.env`.
 
 Notes:
 

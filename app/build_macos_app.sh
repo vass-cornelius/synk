@@ -104,9 +104,18 @@ fi
 touch "$BUNDLE"
 
 if [ "${1:-}" = "--install" ]; then
+  INSTALLED="$HOME/Applications/Synk.app"
+  LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
   mkdir -p "$HOME/Applications"
-  rm -rf "$HOME/Applications/Synk.app"
-  cp -R "$BUNDLE" "$HOME/Applications/Synk.app"
+  rm -rf "$INSTALLED"
+  # Move (not copy) the bundle, so Spotlight finds a single Synk.app instead of
+  # one in ~/Applications and a second one in app/dist.
+  "$LSREGISTER" -u "$BUNDLE" >/dev/null 2>&1 || true
+  mv "$BUNDLE" "$INSTALLED"
+  rmdir "$DIST" 2>/dev/null || true
+  # Tell Launch Services and Spotlight about it right away, rather than whenever they notice.
+  "$LSREGISTER" -f "$INSTALLED" >/dev/null 2>&1 || true
+  mdimport "$INSTALLED" >/dev/null 2>&1 || true
   echo "✅ Installed to ~/Applications/Synk.app (find it with ⌘-Space → Synk)"
 else
   echo "✅ Built $BUNDLE"

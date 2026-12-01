@@ -28,6 +28,7 @@ INSTANCE_LOCK = STATE_DIR / "instance.lock"
 INSTANCE_INFO = STATE_DIR / "instance.json"
 
 ICON_PATHS = [
+    Path.home() / "Applications" / "Synk.app" / "Contents" / "Resources" / "Synk.icns",  # --install moves it here
     APP_DIR / "dist" / "Synk.app" / "Contents" / "Resources" / "Synk.icns",
     APP_DIR / "static" / "icon.png",
 ]
