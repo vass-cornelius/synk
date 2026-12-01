@@ -22,6 +22,7 @@ if str(APP_DIR) not in sys.path:
 
 from service import ROOT_DIR, STATE_DIR, AppState, Reminder, SynkService  # noqa: E402
 from server import SynkServer  # noqa: E402
+from version import APP_VERSION  # noqa: E402
 
 INSTANCE_LOCK = STATE_DIR / "instance.lock"
 INSTANCE_INFO = STATE_DIR / "instance.json"
@@ -165,7 +166,7 @@ def main() -> None:
 
     _macos_branding()
     window = webview.create_window(
-        "Synk",
+        f"Synk (v{APP_VERSION})",
         server.url,
         width=1240,
         height=820,

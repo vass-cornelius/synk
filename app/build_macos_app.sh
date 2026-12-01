@@ -75,7 +75,9 @@ LAUNCHER
 } > "$BUNDLE/Contents/MacOS/Synk"
 chmod +x "$BUNDLE/Contents/MacOS/Synk"
 
-cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
+# The version comes from app/version.py (also shown in the window title).
+VERSION="$("$VENV/bin/python" "$APP_DIR/version.py")"
+cat > "$BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -83,8 +85,8 @@ cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Synk</string>
   <key>CFBundleDisplayName</key><string>Synk</string>
   <key>CFBundleIdentifier</key><string>local.synk.app</string>
-  <key>CFBundleVersion</key><string>1.2</string>
-  <key>CFBundleShortVersionString</key><string>1.2</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>Synk</string>
   <key>CFBundleIconFile</key><string>Synk</string>
