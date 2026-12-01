@@ -1,0 +1,4 @@
+# Only needed to run the tests:
+#   ./venv/bin/python -m pip install -r requirements-dev.txt
+#   ./venv/bin/python -m pytest test_logic.py app/tests
+pytest
