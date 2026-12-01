@@ -680,6 +680,43 @@ function overPlanHint(r) {
   return `<span class="p-hint">This brings ${esc(plan.project)} to ${fmtHours(booked + r.hours)} h ${esc(when)}, ${fmtHours(over)} h more than the ${fmtHours(plan.hours)} h planned.</span>`;
 }
 
+/* ---------------- achievement ---------------- */
+
+/** True once the day's booked hours reach its planned total; days without planning never count. */
+function dayPlanMet(day) {
+  return !!(day && day.planned_total > 0 && day.total_hours >= day.planned_total - 1e-6);
+}
+
+/** A small burst and badge on the day total when an entry completes the day's planned hours. */
+function celebrateDayPlan() {
+  const anchor = $('.entries-panel .total');
+  if (!anchor) return;
+  $$('.achv', anchor).forEach(el => el.remove());
+  const host = document.createElement('div');
+  host.className = 'achv';
+  host.innerHTML = '<span class="achv-badge" role="status"><span class="achv-star" aria-hidden="true">★</span>Planned hours booked</span>';
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const n = 16;
+    for (let i = 0; i < n; i++) {
+      const bit = document.createElement('i');
+      const angle = (i / n) * 2 * Math.PI + Math.random() * 0.35;
+      const dist = 34 + Math.random() * 30;
+      bit.style.setProperty('--dx', `${Math.cos(angle) * dist}px`);
+      bit.style.setProperty('--dy', `${Math.sin(angle) * dist}px`);
+      bit.style.setProperty('--rot', `${Math.round(Math.random() * 360)}deg`);
+      bit.style.background = PALETTE[i % PALETTE.length];
+      bit.style.animationDelay = `${Math.round(Math.random() * 90)}ms`;
+      host.appendChild(bit);
+    }
+  }
+  anchor.appendChild(host);
+  anchor.classList.remove('achieved');
+  void anchor.offsetWidth;  // restart the pop if it is already running
+  anchor.classList.add('achieved');
+  clearTimeout(celebrateDayPlan.timer);
+  celebrateDayPlan.timer = setTimeout(() => { host.remove(); anchor.classList.remove('achieved'); }, 3200);
+}
+
 /* ---------------- save ---------------- */
 
 async function saveEntry(ev) {
@@ -699,6 +736,8 @@ async function saveEntry(ev) {
   if (!body.end) { $('#f-end').focus(); toast('When did you finish?', 'error'); return; }
   if (body.jira_key && !(await verifyJira())) { $('#f-jira').focus(); return; }
 
+  // Remember whether the day's plan was already met, to celebrate only the entry that completes it.
+  const before = state.day && state.day.date === body.date ? state.day : null;
   state.saving = true;
   const btn = $('#save-btn');
   btn.disabled = true;
@@ -718,6 +757,7 @@ async function saveEntry(ev) {
     state.preview = null;
     if (state.filter && state.filter.key !== String(body.project_id)) state.filter = null;
     await loadDay();
+    if (before && !dayPlanMet(before) && state.day && state.day.date === body.date && dayPlanMet(state.day)) celebrateDayPlan();
     loadProjects();
     refreshReminder(true);
     $('#f-jira').focus();
