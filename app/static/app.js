@@ -27,6 +27,7 @@ const state = {
   seq: { day: 0, week: 0, projects: 0, preview: 0, jira: 0 },
   reminder: null,
   filter: null,       // day view: { key, project, customer, color } to show one project only
+  showAllProjects: false,  // entry form: also list projects hidden because they aren't planned this week
   started: false,
 };
 
@@ -71,6 +72,50 @@ function projectTotals(days) {
     }
   });
   return Array.from(map.values()).sort((a, b) => b.hours - a.hours || a.project.localeCompare(b.project));
+}
+/**
+ * Adds Moco planning to projectTotals() rows: each row gets `planned` and `plannedPerDay`.
+ * Projects that are planned but have nothing booked yet are appended, largest plan first.
+ */
+function withPlanned(totals, planned, nDays) {
+  const rows = totals.map(p => ({ ...p, planned: 0, plannedPerDay: Array(nDays).fill(0) }));
+  const byKey = new Map(rows.map(p => [p.key, p]));
+  const extra = [];
+  for (const pl of planned || []) {
+    const k = projectKey(pl);
+    let row = byKey.get(k);
+    if (!row) {
+      row = { key: k, project: pl.project, customer: pl.customer, color: colorFor(pl), hours: 0,
+        perDay: Array(nDays).fill(0), perDayEntries: Array.from({ length: nDays }, () => []),
+        planned: 0, plannedPerDay: Array(nDays).fill(0) };
+      byKey.set(k, row);
+      extra.push(row);
+    }
+    row.planned += pl.hours || 0;
+    (pl.per_day || [pl.hours || 0]).forEach((h, i) => { row.plannedPerDay[i] += h; });
+  }
+  extra.sort((a, b) => b.planned - a.planned || a.project.localeCompare(b.project));
+  return rows.concat(extra);
+}
+/** "1:30 / 4:00" with the plan part styled; just "1:30" when nothing is planned. */
+function warnOverPlan() { return !!(state.status && state.status.warn_over_plan); }
+/** Mirrors logic.over_plan_hours: how far booked goes over a plan; 0 without a plan. */
+function overPlan(planned, booked) {
+  if (!planned || planned <= 0) return 0;
+  const over = booked - planned;
+  return over > 1e-6 ? over : 0;
+}
+function bookedVsPlanned(booked, planned) {
+  if (!planned) return fmtHours(booked);
+  const cls = warnOverPlan() && overPlan(planned, booked) ? 'plan over'
+    : booked >= planned - 1e-6 ? 'plan met' : 'plan';
+  return `${fmtHours(booked)}<span class="${cls}"> / ${fmtHours(planned)}</span>`;
+}
+function planTip(booked, planned) {
+  if (!planned) return `Booked ${fmtHours(booked)} h · nothing planned`;
+  const diff = booked - planned;
+  const rest = Math.abs(diff) < 1e-6 ? 'as planned' : diff < 0 ? `${fmtHours(-diff)} h left` : `${fmtHours(diff)} h over plan`;
+  return `Booked ${fmtHours(booked)} h of ${fmtHours(planned)} h planned · ${rest}`;
 }
 function longDate(iso, opts = { weekday: 'long', day: 'numeric', month: 'long' }) {
   return fromISO(iso).toLocaleDateString(undefined, opts);
@@ -272,7 +317,10 @@ function renderDayHeader(date, day) {
     : `${rel} · ${count} ${count === 1 ? 'entry' : 'entries'}`;
   $('#day-total-label').textContent = f ? 'This project' : 'Booked';
   $('#day-total').textContent = day ? fmtHours(f ? shown.reduce((a, e) => a + (e.hours || 0), 0) : day.total_hours) : '–';
-  $('#day-total-of').textContent = f && day ? `of ${fmtHours(day.total_hours)} booked` : '';
+  const of = $('#day-total-of');
+  of.textContent = !day ? '' : f ? `of ${fmtHours(day.total_hours)} booked`
+    : day.planned_total ? `of ${fmtHours(day.planned_total)} planned` : '';
+  of.title = day && day.planning_error ? `Moco planning could not be loaded: ${day.planning_error}` : '';
   renderFilterBar();
 }
 
@@ -308,23 +356,29 @@ function timedEntries() {
   return (state.day ? state.day.entries : []).filter(e => e.start && e.end);
 }
 
+/** Booked and planned hours per project for the shown day. */
+function dayProjectRows() {
+  const day = state.day;
+  return withPlanned(projectTotals([day ? day.entries : []]), day ? day.planned : [], 1);
+}
+
 function renderDayProjects() {
   const box = $('#day-projects');
-  const totals = projectTotals([state.day ? state.day.entries : []]);
+  const totals = dayProjectRows();
   if (!totals.length) { box.innerHTML = ''; box.hidden = true; return; }
   const sum = totals.reduce((a, p) => a + p.hours, 0) || 1;
   const f = state.filter;
   const cls = p => (f ? (p.key === f.key ? ' active' : ' dim') : '');
   box.hidden = false;
-  box.innerHTML = `<div class="ptotals-bar">${totals.map(p =>
+  box.innerHTML = `<div class="ptotals-bar">${totals.filter(p => p.hours).map(p =>
     `<span class="${cls(p).trim()}" style="--c:${p.color};flex-grow:${p.hours}" title="${esc(`${p.project} · ${fmtHours(p.hours)} h`)}"></span>`).join('')}</div>
     <ul class="ptotals">${totals.map(p => `<li class="${cls(p).trim()}" style="--c:${p.color}">
       <button type="button" data-project="${esc(p.key)}" aria-pressed="${f && p.key === f.key ? 'true' : 'false'}"
-        title="${f && p.key === f.key ? 'Show all projects' : 'Show only this project'}">
+        title="${esc(`${planTip(p.hours, p.planned)}\n${f && p.key === f.key ? 'Click to show all projects' : 'Click to show only this project'}`)}">
         <span class="pt-dot"></span>
         <span class="pt-name"><span class="pt-project">${esc(p.project)}</span>${p.customer ? `<span class="pt-customer">${esc(p.customer)}</span>` : ''}</span>
-        <span class="pt-share">${Math.round((p.hours / sum) * 100)}%</span>
-        <span class="pt-hours">${fmtHours(p.hours)}</span>
+        <span class="pt-share">${p.hours ? `${Math.round((p.hours / sum) * 100)}%` : ''}</span>
+        <span class="pt-hours">${bookedVsPlanned(p.hours, p.planned)}</span>
       </button>
     </li>`).join('')}</ul>`;
 }
@@ -338,6 +392,7 @@ function renderDay() {
   if (!day.entries.length) {
     renderDayEmpty('No entries yet', 'Fill in the form to log your first block of time for this day.');
     renderTimeline();
+    renderDayProjects();  // still show what is planned for the day
     return;
   }
   const parts = [];
@@ -434,10 +489,16 @@ function currentProject() {
   return state.projects ? state.projects.projects.find(p => String(p.id) === id) : null;
 }
 
+const SHOW_ALL = '__all', ONLY_PLANNED = '__planned';
+
 function renderProjects() {
   const sel = $('#f-project');
   const previous = sel.dataset.chosen || '';
-  const { projects, default_project_id } = state.projects;
+  const all = state.projects.projects;
+  const hiddenCount = all.filter(p => p.hidden).length;
+  const showAll = state.showAllProjects || !hiddenCount;
+  const projects = showAll ? all : all.filter(p => !p.hidden);
+  const default_project_id = hiddenCount && showAll ? state.projects.all_default_project_id : state.projects.default_project_id;
   if (!projects.length) {
     sel.innerHTML = '<option value="">No assigned projects with active tasks</option>';
     renderTasks();
@@ -456,6 +517,11 @@ function renderProjects() {
       html += `<option value="${p.id}">${esc(p.name)}${star}</option>`;
     }
     html += '</optgroup>';
+  }
+  if (hiddenCount) {
+    html += showAll
+      ? `<optgroup label="──────────"><option value="${ONLY_PLANNED}">Only projects planned this week</option></optgroup>`
+      : `<optgroup label="──────────"><option value="${SHOW_ALL}">Show all projects (${hiddenCount} not planned this week)…</option></optgroup>`;
   }
   sel.innerHTML = html;
   const ids = projects.map(p => String(p.id));
@@ -589,7 +655,8 @@ async function runPreview() {
     box.className = 'preview';
     box.innerHTML = `<span class="p-main">${r.start} → ${r.end} · ${fmtHours(r.hours)} h</span>
       <span class="p-desc">${esc(r.description)}</span>
-      ${overlaps.length ? `<span class="p-warn">⚠ Overlaps ${overlaps.map(o => `${o.start}–${o.end}`).join(', ')}</span>` : ''}`;
+      ${overlaps.length ? `<span class="p-warn">⚠ Overlaps ${overlaps.map(o => `${o.start}–${o.end}`).join(', ')}</span>` : ''}
+      ${overPlanHint(r)}`;
   } catch (e) {
     if (seq !== state.seq.preview) return;
     state.preview = null;
@@ -597,6 +664,20 @@ async function runPreview() {
     box.textContent = e.message;
   }
   if (state.day) renderTimeline();
+}
+
+/** A gentle note when the previewed entry books the project above its plan for the shown day. */
+function overPlanHint(r) {
+  const day = state.day;
+  const pid = $('#f-project').value;
+  if (!warnOverPlan() || !day || day.date !== state.date || !pid) return '';
+  const plan = (day.planned || []).find(p => String(p.project_id) === pid);
+  if (!plan) return '';
+  const booked = day.entries.filter(e => String(e.project_id) === pid).reduce((a, e) => a + (e.hours || 0), 0);
+  const over = overPlan(plan.hours, booked + r.hours);
+  if (!over) return '';
+  const when = state.date === todayISO() ? 'today' : `on ${longDate(state.date, { weekday: 'short', day: 'numeric', month: 'short' })}`;
+  return `<span class="p-hint">This brings ${esc(plan.project)} to ${fmtHours(booked + r.hours)} h ${esc(when)}, ${fmtHours(over)} h more than the ${fmtHours(plan.hours)} h planned.</span>`;
 }
 
 /* ---------------- save ---------------- */
@@ -666,8 +747,8 @@ async function loadWeek() {
 }
 
 /** Tooltip for one project on one day: header line, then its entries (the day view has the full details). */
-function weekCellTip(p, d, hours, entries) {
-  const head = `${p.project}${p.customer ? ` · ${p.customer}` : ''} · ${longDate(d.date, { weekday: 'short', day: 'numeric', month: 'short' })} · ${fmtHours(hours)} h`;
+function weekCellTip(p, d, hours, entries, planned = 0) {
+  const head = `${p.project}${p.customer ? ` · ${p.customer}` : ''} · ${longDate(d.date, { weekday: 'short', day: 'numeric', month: 'short' })} · ${fmtHours(hours)} h${planned ? ` of ${fmtHours(planned)} h planned` : ''}`;
   const MAX = 8;
   const lines = entries.slice(0, MAX).map(e => {
     const when = e.start ? `${e.start}–${e.end}` : `${fmtHours(e.hours)} h`;
@@ -680,12 +761,13 @@ function weekCellTip(p, d, hours, entries) {
 
 /** Tooltip for a day's Booked cell: total, first start to last end, entry count. */
 function weekDayTip(d) {
-  if (!d.entries.length) return 'Nothing booked';
+  const plan = d.planned_hours ? `\nPlanned ${fmtHours(d.planned_hours)} h` : '';
+  if (!d.entries.length) return `Nothing booked${plan}`;
   const timed = d.entries.filter(e => e.start && e.end);
   const span = timed.length
     ? ` · ${fromMinutes(Math.min(...timed.map(e => toMinutes(e.start))))}–${fromMinutes(Math.max(...timed.map(e => toMinutes(e.end))))}`
     : '';
-  return `Booked ${fmtHours(d.total_hours)} h${span} · ${d.entries.length} ${d.entries.length === 1 ? 'entry' : 'entries'}`;
+  return `Booked ${fmtHours(d.total_hours)} h${span} · ${d.entries.length} ${d.entries.length === 1 ? 'entry' : 'entries'}${plan}`;
 }
 
 function renderWeek() {
@@ -696,10 +778,13 @@ function renderWeek() {
   const weeksAgo = Math.round((fromISO(thisMonday) - f) / (7 * 86400000));
   $('#week-sub').textContent = weeksAgo === 0 ? 'This week' : weeksAgo === 1 ? 'Last week' : weeksAgo > 0 ? `${weeksAgo} weeks ago` : `In ${-weeksAgo} weeks`;
   $('#week-total').textContent = fmtHours(w.total_hours);
+  const of = $('#week-total-of');
+  of.textContent = w.planned_total ? `of ${fmtHours(w.planned_total)} planned` : '';
+  of.title = w.planning_error ? `Moco planning could not be loaded: ${w.planning_error}` : '';
 
   const today = todayISO();
   const maxH = Math.max(8, ...w.days.map(d => d.total_hours));
-  const totals = projectTotals(w.days.map(d => d.entries));
+  const totals = withPlanned(projectTotals(w.days.map(d => d.entries)), w.planned, w.days.length);
   const dayCls = (d, i) => `${d.date === today ? ' today' : ''}${i >= 5 ? ' weekend' : ''}`;
   const dash = '<span class="muted">–</span>';
 
@@ -723,17 +808,19 @@ function renderWeek() {
     ${p.perDay.map((h, i) => {
       const d = w.days[i];
       return h
-        ? `<td class="num has${dayCls(d, i)}" data-day="${d.date}" data-project="${esc(p.key)}" title="${esc(`${weekCellTip(p, d, h, p.perDayEntries[i])}\n\nClick to open this day for this project only`)}">${fmtHours(h)}</td>`
-        : `<td class="num${dayCls(d, i)}">${dash}</td>`;
+        ? `<td class="num has${dayCls(d, i)}" data-day="${d.date}" data-project="${esc(p.key)}" title="${esc(`${weekCellTip(p, d, h, p.perDayEntries[i], p.plannedPerDay[i])}\n\nClick to open this day for this project only`)}">${fmtHours(h)}</td>`
+        : p.plannedPerDay[i]
+          ? `<td class="num${dayCls(d, i)}" title="${esc(`Planned ${fmtHours(p.plannedPerDay[i])} h · nothing booked`)}">${dash}</td>`
+          : `<td class="num${dayCls(d, i)}">${dash}</td>`;
     }).join('')}
-    <td class="num total-col">${fmtHours(p.hours)}</td></tr>`).join('')
-    : '<tr><td colspan="9" class="muted wk-empty">Nothing booked this week</td></tr>';
+    <td class="num total-col" title="${esc(planTip(p.hours, p.planned))}">${bookedVsPlanned(p.hours, p.planned)}</td></tr>`).join('')
+    : '<tr><td colspan="9" class="muted wk-empty">Nothing booked or planned this week</td></tr>';
 
   $('#week-grid').innerHTML = `<div class="table-scroll"><table class="ptable wtable">
     <colgroup><col class="c-proj"><col class="c-day" span="7"><col class="c-total"></colgroup>
     <thead>
-      <tr><th scope="col">Project</th>${headDays}<th scope="col" class="num total-col">Week</th></tr>
-      <tr class="wk-booked"><th scope="row">Booked</th>${booked}<td class="num total-col">${fmtHours(w.total_hours)}</td></tr>
+      <tr><th scope="col">Project</th>${headDays}<th scope="col" class="num total-col"><span class="wk-name">Week</span><span class="wk-date">booked / plan</span></th></tr>
+      <tr class="wk-booked"><th scope="row">Booked</th>${booked}<td class="num total-col" title="${esc(planTip(w.total_hours, w.planned_total))}">${bookedVsPlanned(w.total_hours, w.planned_total)}</td></tr>
     </thead>
     <tbody>${rows}</tbody>
   </table></div>`;
@@ -764,6 +851,8 @@ async function loadSettings() {
     s.jira.forEach(addJiraInstance);
     $('#s-default-task').value = s.default_task_name;
     $('#s-task-filter').value = s.task_filter_regex;
+    $('#s-hide-unplanned').checked = !!s.hide_unplanned_projects;
+    $('#s-warn-over-plan').checked = !!s.warn_over_plan;
     $('#s-min').value = s.min_duration_minutes;
     $('#s-max').value = s.max_duration_minutes;
     $('#s-rounding').value = s.duration_rounding_increment;
@@ -789,6 +878,8 @@ async function saveSettings(ev) {
     jira,
     default_task_name: $('#s-default-task').value.trim(),
     task_filter_regex: $('#s-task-filter').value.trim(),
+    hide_unplanned_projects: $('#s-hide-unplanned').checked,
+    warn_over_plan: $('#s-warn-over-plan').checked,
     min_duration_minutes: $('#s-min').value.trim(),
     max_duration_minutes: $('#s-max').value.trim(),
     duration_rounding_increment: $('#s-rounding').value.trim(),
@@ -865,6 +956,12 @@ function bind() {
   $('#conn-pill').addEventListener('click', reconnect);
 
   $('#f-project').addEventListener('change', e => {
+    if (e.target.value === SHOW_ALL || e.target.value === ONLY_PLANNED) {
+      state.showAllProjects = e.target.value === SHOW_ALL;
+      renderProjects();  // keeps the previous choice when it is still listed
+      e.target.focus();
+      return;
+    }
     e.target.dataset.chosen = e.target.value;
     renderTasks(true);
     schedulePreview();
@@ -905,8 +1002,9 @@ function bind() {
     const row = e.target.closest('#day-projects [data-project]');
     if (row) {
       const key = row.dataset.project;
-      const entry = state.day && state.day.entries.find(x => projectKey(x) === key);
-      setFilter(state.filter && state.filter.key === key ? null : entry ? filterFromEntry(entry) : null);
+      const p = dayProjectRows().find(x => x.key === key);
+      setFilter(state.filter && state.filter.key === key ? null
+        : p ? { key: p.key, project: p.project, customer: p.customer, color: p.color } : null);
     }
   });
   $('#entries').addEventListener('click', e => {

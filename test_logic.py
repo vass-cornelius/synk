@@ -167,3 +167,134 @@ def test_get_last_activity_returns_none_when_no_activities(mock_moco_get, tracke
     result = tracker.get_last_activity(date(2023, 1, 1))
     assert result is None
     mock_moco_get.assert_called_once()
+
+# --- Planning (planned vs booked hours) ---
+
+from logic import planned_hours_by_day, booked_hours_by_project, format_hours
+import track_time
+
+
+def _plan(pid, starts, ends, hours, **extra):
+    return {"project": {"id": pid, "name": f"P{pid}"} if pid else None,
+            "starts_on": starts, "ends_on": ends, "hours_per_day": hours, **extra}
+
+
+def test_planned_hours_spread_over_weekdays_and_clipped():
+    entries = [
+        _plan(1, "2026-11-27", "2026-12-01", 4),   # Fri..Tue: weekend skipped
+        _plan(1, "2026-11-30", "2026-11-30", 2),   # adds up with the entry above
+        _plan(2, "2026-11-28", "2026-11-28", 3),   # Saturday only: counts on Saturday
+        _plan(None, "2026-11-30", "2026-11-30", 8, deal={"id": 9}),  # deal: skipped
+        {"project": {"id": 3}},                    # malformed: skipped
+    ]
+    out = planned_hours_by_day(entries, date(2026, 11, 28), date(2026, 12, 1))
+    assert out == {
+        date(2026, 11, 28): {2: 3.0},
+        date(2026, 11, 30): {1: 6.0},
+        date(2026, 12, 1): {1: 4.0},
+    }
+
+
+def test_booked_hours_by_project_and_format_hours():
+    acts = [{"project": {"id": 1}, "hours": 1.5}, {"project": {"id": 1}, "hours": 0.25}, {"project": {}, "hours": 3}]
+    assert booked_hours_by_project(acts) == {1: 1.75}
+    assert format_hours(1.75) == "1:45" and format_hours(0) == "0:00" and format_hours(10.5) == "10:30"
+
+
+def test_get_planning_entries_reads_all_pages(tracker):
+    pages = [[_plan(1, "2026-12-01", "2026-12-01", 1)] * 100, [_plan(2, "2026-12-01", "2026-12-01", 1)]]
+    with patch("logic.moco_get", side_effect=pages) as moco_get:
+        entries = tracker.get_planning_entries(date(2026, 12, 1), date(2026, 12, 7))
+    assert len(entries) == 101
+    first, second = (c.kwargs["params"] for c in moco_get.call_args_list)
+    assert first == {"user_id": 123, "period": "2026-12-01:2026-12-07", "page": 1}
+    assert second["page"] == 2
+
+
+def test_get_day_hours_by_project(tracker):
+    with patch("logic.moco_get", return_value=[_plan(1, "2026-12-01", "2026-12-01", 4), _plan(2, "2026-12-01", "2026-12-01", 2)]):
+        hours = tracker.get_day_hours_by_project(date(2026, 12, 1), [{"project": {"id": 1}, "hours": 1.5},
+                                                                     {"project": {"id": 3}, "hours": 1}])
+    assert hours == {1: {"planned": 4.0, "booked": 1.5}, 2: {"planned": 2.0, "booked": 0},
+                     3: {"planned": 0, "booked": 1}}
+
+
+def test_project_hours_note():
+    assert track_time.project_hours_note(None, "today") == ""
+    assert track_time.project_hours_note({"planned": 0, "booked": 0}, "today") == ""
+    note = track_time.project_hours_note({"planned": 4, "booked": 1.5}, "today")
+    assert "planned today: 4:00 / booked today: 1:30" in note
+
+
+# --- Hiding projects that aren't planned this week ---
+
+from logic import split_planned_projects
+
+
+def test_split_planned_projects_keeps_order_and_drops_hidden_default():
+    a, b, c = {"id": 1}, {"id": 2}, {"id": 3}
+    assert split_planned_projects([a, b, c], a, {1, 3}) == ([a, c], a)
+    assert split_planned_projects([b, a, c], b, {1, 3}) == ([a, c], None)
+    # Nothing planned this week: keep everything instead of an empty list.
+    assert split_planned_projects([a, b], a, set()) == ([a, b], a)
+    assert split_planned_projects([a, b], a, {99}) == ([a, b], a)
+
+
+def test_get_week_planned_project_ids_uses_monday_to_sunday(tracker):
+    with patch("logic.moco_get", return_value=[_plan(1, "2026-12-01", "2026-12-01", 4),
+                                                _plan(2, "2026-12-03", "2026-12-04", 2)]) as moco_get:
+        ids = tracker.get_week_planned_project_ids(date(2026, 12, 3))
+    assert ids == {1, 2}
+    assert moco_get.call_args.kwargs["params"]["period"] == "2026-11-30:2026-12-06"
+
+
+def test_ask_for_project_offers_show_all():
+    a = {"id": 1, "name": "A", "customer": {"name": "X"}}
+    b = {"id": 2, "name": "B", "customer": {"name": "X"}}
+    console = MagicMock()
+    # 'a' switches to the full list; "2" then picks the second project of that list.
+    with patch.object(track_time.Prompt, "ask", side_effect=["a", "2"]):
+        chosen = track_time.ask_for_project(console, [a], None, all_projects=[a, b], all_default=None)
+    assert chosen is b
+    printed = " ".join(str(c.args[0]) for c in console.print.call_args_list if c.args)
+    assert "Show all projects (1 not planned this week)" in printed
+    # Without hidden projects, 'a' is not a valid answer and no show-all line is printed.
+    console = MagicMock()
+    with patch.object(track_time.Prompt, "ask", side_effect=["a", "1"]):
+        assert track_time.ask_for_project(console, [a, b], None, all_projects=[a, b]) is a
+    assert not any("Show all" in str(c.args[0]) for c in console.print.call_args_list if c.args)
+
+
+def test_env_flag(monkeypatch):
+    for value, expected in [("true", True), ("Yes", True), ("1", True), ("false", False), ("", False)]:
+        monkeypatch.setenv("SYNK_TEST_FLAG", value)
+        assert track_time.env_flag("SYNK_TEST_FLAG") is expected
+
+
+# --- Hint when booking more than planned ---
+
+from logic import over_plan_hours
+
+
+def test_over_plan_hours():
+    assert over_plan_hours(4, 3, 1.5) == 0.5
+    assert over_plan_hours(4, 3, 1) == 0          # exactly the plan
+    assert over_plan_hours(4, 0, 2) == 0          # within the plan
+    assert over_plan_hours(0, 5, 1) == 0          # nothing planned: never warn
+    assert over_plan_hours(None, 5, 1) == 0
+
+
+def test_over_plan_note():
+    project = {"id": 1, "name": "Website"}
+    note = track_time.over_plan_note(project, 1.5, {1: {"planned": 4, "booked": 3}}, "today")
+    assert "This brings Website to 4:30 today, 0:30 more than the 4:00 planned." in note
+    assert track_time.over_plan_note(project, 1, {1: {"planned": 4, "booked": 3}}, "today") == ""
+    assert track_time.over_plan_note(project, 8, {}, "today") == ""
+
+
+def test_planning_flags_default_to_on(monkeypatch):
+    monkeypatch.delenv("SYNK_TEST_FLAG", raising=False)
+    assert track_time.env_flag("SYNK_TEST_FLAG", default=True) is True
+    monkeypatch.setenv("SYNK_TEST_FLAG", "false")
+    assert track_time.env_flag("SYNK_TEST_FLAG", default=True) is False
+    assert track_time.parse_flag("", default=True) is True and track_time.parse_flag("off", default=True) is False

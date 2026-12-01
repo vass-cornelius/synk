@@ -1,9 +1,9 @@
 """
 Service layer for the Synk desktop app.
 
-This module wraps the unchanged CLI modules (``logic.py`` and ``track_time.py``)
+This module wraps the CLI modules (``logic.py`` and ``track_time.py``)
 and exposes plain-dict results that the HTTP API hands to the web UI.
-Nothing in the original sources is modified; we only import and call them.
+Business logic lives in those modules; this layer only imports and calls them.
 """
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ from logic import (  # noqa: E402  (original business logic, reused as-is)
     TimeTracker,
     moco_get,
     parse_and_validate_time_input,
+    planned_hours_by_day,
+    split_planned_projects,
 )
 
 ENV_PATH = ROOT_DIR / ".env"
@@ -339,6 +341,7 @@ class SynkService:
             "user": self.user,
             "moco_subdomain": cfg.get("moco_subdomain"),
             "jira_instances": sorted(cfg.get("jira_instances", {}).keys()),
+            "warn_over_plan": bool(cfg.get("warn_over_plan")),
             "rules": {
                 "min_minutes": cfg.get("min_duration_minutes"),
                 "max_minutes": cfg.get("max_duration_minutes"),
@@ -348,16 +351,52 @@ class SynkService:
 
     # -- entries ------------------------------------------------------------
 
+    def _planning(self, tracker: TimeTracker, start: date, end: date) -> Dict[str, Any]:
+        """Planned hours per project for start..end, one value per day.
+
+        Planning is optional: if Moco refuses or fails, the error is returned
+        so the UI can still show the booked hours.
+        """
+        try:
+            raw = tracker.get_planning_entries(start, end)
+        except Exception as e:  # SynkError, network errors, unexpected payloads
+            return {"projects": [], "error": str(e)}
+        per_day = planned_hours_by_day(raw, start, end)
+        days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+        names: Dict[int, Dict[str, Any]] = {}
+        for entry in raw:
+            project = entry.get("project") or {}
+            if project.get("id") is not None:
+                names.setdefault(project["id"], project)
+        projects = []
+        for pid in sorted({p for hours in per_day.values() for p in hours}):
+            per = [round(per_day.get(d, {}).get(pid, 0), 4) for d in days]
+            info = names.get(pid, {})
+            projects.append({
+                "project_id": pid,
+                "project": info.get("name", "N/A"),
+                "customer": info.get("customer_name"),
+                "hours": round(sum(per), 4),
+                "per_day": per,
+            })
+        self.colors.assign(projects)
+        return {"projects": projects, "error": None}
+
     def day(self, day: date) -> Dict[str, Any]:
         tracker = self._require()
         activities = tracker.get_daily_entries(day)
         last = max(activities, key=lambda a: a.get("id", 0)) if activities else None
         entries = [format_activity(a) for a in activities]
         self.colors.assign(entries)
+        planning = self._planning(tracker, day, day)
+        planned = [{k: v for k, v in p.items() if k != "per_day"} for p in planning["projects"]]
         return {
             "date": day.isoformat(),
             "entries": entries,
             "total_hours": round(sum(e["hours"] for e in entries), 4),
+            "planned": planned,
+            "planned_total": round(sum(p["hours"] for p in planned), 4),
+            "planning_error": planning["error"],
             "last_end": tracker.get_start_time_suggestion(last),
         }
 
@@ -370,6 +409,7 @@ class SynkService:
         by_day: Dict[str, List[Dict[str, Any]]] = {}
         for activity in activities:
             by_day.setdefault(activity.get("date"), []).append(activity)
+        planning = self._planning(tracker, monday, sunday)
         days = []
         for i in range(7):
             current = (monday + timedelta(days=i)).isoformat()
@@ -380,9 +420,13 @@ class SynkService:
                 "date": current,
                 "entries": entries,
                 "total_hours": round(sum(e["hours"] for e in entries), 4),
+                "planned_hours": round(sum(p["per_day"][i] for p in planning["projects"]), 4),
             })
         return {"from": monday.isoformat(), "to": sunday.isoformat(), "days": days,
-                "total_hours": round(sum(d["total_hours"] for d in days), 4)}
+                "total_hours": round(sum(d["total_hours"] for d in days), 4),
+                "planned": planning["projects"],
+                "planned_total": round(sum(p["hours"] for p in planning["projects"]), 4),
+                "planning_error": planning["error"]}
 
     # -- projects & tasks ---------------------------------------------------
 
@@ -394,6 +438,18 @@ class SynkService:
 
         last = tracker.get_last_activity(day)
         projects, default_project = tracker.get_project_choices(day, last)
+        # "Only show projects planned this week": hidden projects stay in the list, flagged,
+        # so the UI can still offer them via "Show all projects".
+        visible_ids = {p["id"] for p in projects}
+        visible_default = default_project
+        planning_error = None
+        if (self.config or {}).get("hide_unplanned_projects"):
+            try:
+                planned_ids = tracker.get_week_planned_project_ids(day)
+                visible, visible_default = split_planned_projects(projects, default_project, planned_ids)
+                visible_ids = {p["id"] for p in visible}
+            except Exception as e:  # planning is optional: show everything
+                planning_error = str(e)
         out = []
         for project in projects:
             self._project_by_id[project["id"]] = project
@@ -410,10 +466,13 @@ class SynkService:
                 "tasks": [{"id": t["id"], "name": t["display_name"].strip(),
                            "billable": t.get("billable", True)} for t in tasks],
                 "default_task_id": default_task["id"] if default_task else None,
+                "hidden": project["id"] not in visible_ids,
             })
         payload = {
             "projects": out,
-            "default_project_id": default_project["id"] if default_project else None,
+            "default_project_id": visible_default["id"] if visible_default else None,
+            "all_default_project_id": default_project["id"] if default_project else None,
+            "planning_error": planning_error,
         }
         self._projects_cache[key] = payload
         return payload
@@ -539,6 +598,8 @@ class SynkService:
             } for name in instances],
             "default_task_name": get("DEFAULT_TASK_NAME"),
             "task_filter_regex": get("TASK_FILTER_REGEX"),
+            "hide_unplanned_projects": track_time.parse_flag(get("HIDE_UNPLANNED_PROJECTS"), default=True),
+            "warn_over_plan": track_time.parse_flag(get("WARN_OVER_PLAN"), default=True),
             "min_duration_minutes": get("MIN_DURATION_MINUTES"),
             "max_duration_minutes": get("MAX_DURATION_MINUTES"),
             "duration_rounding_increment": get("DURATION_ROUNDING_INCREMENT"),
@@ -590,6 +651,9 @@ class SynkService:
                 except re.error as e:
                     raise ApiError(f"{key} is not a valid regex: {e}")
             updates[key] = value
+
+        updates["HIDE_UNPLANNED_PROJECTS"] = "true" if data.get("hide_unplanned_projects") else "false"
+        updates["WARN_OVER_PLAN"] = "true" if data.get("warn_over_plan") else "false"
 
         for field, key in (("min_duration_minutes", "MIN_DURATION_MINUTES"), ("max_duration_minutes", "MAX_DURATION_MINUTES")):
             value = text(field)

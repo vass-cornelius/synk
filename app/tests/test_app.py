@@ -128,6 +128,57 @@ def test_day_and_week_entries_carry_project_color(service):
     assert week["days"][0]["entries"][0]["color"] == day_color
 
 
+def _route(responses):
+    """Mocked Moco session.get that answers per endpoint (the URL ends with the endpoint)."""
+    def get(url, params=None):
+        resp = MagicMock()
+        endpoint = url.rsplit("/api/v1/", 1)[1]
+        value = responses[endpoint]
+        if isinstance(value, Exception):
+            resp.raise_for_status.side_effect = value
+        else:
+            resp.json.return_value = value
+        return resp
+    return get
+
+
+PLANNING = [
+    {"project": {"id": 5, "name": "P", "customer_name": "ACME"}, "starts_on": "2026-11-30", "ends_on": "2026-12-02", "hours_per_day": 4},
+    {"project": {"id": 6, "name": "Q", "customer_name": "Other"}, "starts_on": "2026-12-01", "ends_on": "2026-12-01", "hours_per_day": 2},
+]
+ACTIVITIES = [{"id": 1, "date": "2026-12-01", "hours": 1.5, "description": "A (0900-1030)", "project": {"id": 5, "name": "P"}}]
+
+
+def test_day_includes_planned_hours_per_project(service):
+    service.tracker.moco_session.get.side_effect = _route({"activities": ACTIVITIES, "planning_entries": PLANNING})
+    day = service.day(date(2026, 12, 1))
+    planned = {p["project_id"]: p for p in day["planned"]}
+    assert planned[5]["hours"] == 4 and planned[6]["hours"] == 2
+    assert planned[6]["project"] == "Q" and planned[6]["customer"] == "Other"
+    assert planned[5]["color"] == day["entries"][0]["color"]  # same project, same color
+    assert day["planned_total"] == 6 and day["total_hours"] == 1.5
+    assert day["planning_error"] is None
+
+
+def test_week_includes_planned_hours(service):
+    service.tracker.moco_session.get.side_effect = _route({"activities": ACTIVITIES, "planning_entries": PLANNING})
+    week = service.week(date(2026, 12, 1))
+    planned = {p["project_id"]: p for p in week["planned"]}
+    assert planned[5]["per_day"] == [4, 4, 4, 0, 0, 0, 0] and planned[5]["hours"] == 12
+    assert [d["planned_hours"] for d in week["days"]][:3] == [4, 6, 4]
+    assert week["planned_total"] == 14 and week["total_hours"] == 1.5
+
+
+def test_planning_failure_keeps_booked_hours(service):
+    import requests
+    service.tracker.moco_session.get.side_effect = _route({
+        "activities": ACTIVITIES, "planning_entries": requests.exceptions.HTTPError("403 Forbidden")})
+    day = service.day(date(2026, 12, 1))
+    assert day["total_hours"] == 1.5 and day["planned"] == [] and "403" in day["planning_error"]
+    week = service.week(date(2026, 12, 1))
+    assert week["planned_total"] == 0 and "403" in week["planning_error"]
+
+
 def test_duration_applies_rounding_and_rules(service):
     service._project_by_id[1] = PROJECT
     r = service.duration("900", "10:08", project_id=1, day=date(2026, 11, 30), jira_key="proj-1", comment="Work")
@@ -144,6 +195,34 @@ def test_projects_payload_uses_original_sorting_and_defaults(service):
     tasks = out["projects"][0]["tasks"]
     assert [t["name"] for t in tasks] == ["CH: Main", "(Internal)"]  # MK: filtered, non-billable last
     assert out["projects"][0]["default_task_id"] == 100
+
+
+OTHER = {**PROJECT, "id": 2, "name": "Intranet"}
+
+
+def test_projects_hide_unplanned_flags_projects_and_default(service):
+    service.tracker.get_project_choices = MagicMock(return_value=([OTHER, PROJECT], OTHER))
+    service.tracker.get_last_activity = MagicMock(return_value=None)
+    service.tracker.get_week_planned_project_ids = MagicMock(return_value={1})
+    out = service.projects(date(2026, 11, 30))
+    assert [p["hidden"] for p in out["projects"]] == [False, False]  # setting off: nothing hidden
+    assert out["default_project_id"] == 2
+
+    service.config["hide_unplanned_projects"] = True
+    out = service.projects(date(2026, 11, 30), refresh=True)
+    assert {p["id"]: p["hidden"] for p in out["projects"]} == {2: True, 1: False}
+    assert out["default_project_id"] is None and out["all_default_project_id"] == 2
+    assert service._project(2, date(2026, 11, 30)) is OTHER  # hidden projects can still be booked
+
+
+def test_projects_hide_unplanned_shows_all_when_planning_fails(service):
+    service.config["hide_unplanned_projects"] = True
+    service.tracker.get_project_choices = MagicMock(return_value=([OTHER, PROJECT], OTHER))
+    service.tracker.get_last_activity = MagicMock(return_value=None)
+    service.tracker.get_week_planned_project_ids = MagicMock(side_effect=SynkError("403"))
+    out = service.projects(date(2026, 11, 30))
+    assert not any(p["hidden"] for p in out["projects"])
+    assert out["default_project_id"] == 2 and "403" in out["planning_error"]
 
 
 def test_save_entry_builds_original_entry_data(service):
@@ -219,6 +298,7 @@ def test_save_settings_keeps_secrets_comments_and_unknown_keys(service, monkeypa
                   "token": "", "keys": "proj,ops"}],
         "default_task_name": r"^CH:\s*Main", "task_filter_regex": "", "min_duration_minutes": "15",
         "max_duration_minutes": "", "duration_rounding_increment": "0,25", "project_duration_rules": rules,
+        "hide_unplanned_projects": True, "warn_over_plan": False,
     })
     text = service.env_path.read_text()
     assert '# old: MOCO_API_KEY="ancient"' in text
@@ -231,8 +311,20 @@ def test_save_settings_keeps_secrets_comments_and_unknown_keys(service, monkeypa
     assert values["DEFAULT_TASK_NAME"] == r"^CH:\s*Main"
     assert values["DURATION_ROUNDING_INCREMENT"] == "0.25"
     assert json.loads(values["PROJECT_DURATION_RULES"]) == json.loads(rules)
+    assert values["HIDE_UNPLANNED_PROJECTS"] == "true"
+    assert service.get_settings()["hide_unplanned_projects"] is True
+    assert values["WARN_OVER_PLAN"] == "false"
+    assert service.get_settings()["warn_over_plan"] is False
     assert (service.state_dir / "env.backup").read_text() == ENV_SAMPLE
     assert oct(os.stat(service.env_path).st_mode & 0o777) == "0o600"
+
+
+def test_planning_settings_default_to_on(service):
+    service.env_path.write_text('MOCO_SUBDOMAIN="acme"\n')
+    settings = service.get_settings()
+    assert settings["hide_unplanned_projects"] is True and settings["warn_over_plan"] is True
+    service.config["warn_over_plan"] = True
+    assert service.status()["warn_over_plan"] is True
 
 
 @pytest.mark.parametrize("patch,message", [

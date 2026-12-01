@@ -132,6 +132,7 @@
           <div class="total">
             <span class="muted">Booked</span>
             <strong id="week-total">0:00</strong>
+            <span class="muted" id="week-total-of"></span>
           </div>
         </div>
         <div class="week-table" id="week-grid"></div>
@@ -181,6 +182,26 @@
               <label for="s-task-filter">Hide tasks matching (regex)</label>
               <input id="s-task-filter" placeholder="^MK:" spellcheck="false">
             </div>
+          </div>
+          <div class="panel-row setting-switch">
+            <div>
+              <label for="s-hide-unplanned"><strong>Only show projects planned this week</strong></label>
+              <p class="muted small">Hides projects you have no Moco planning for in the selected week from the project list (here and in the terminal). "Show all projects" in the list still reaches them. If nothing is planned that week, all projects are shown.</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="s-hide-unplanned">
+              <span class="track"><span class="thumb"></span></span>
+            </label>
+          </div>
+          <div class="panel-row setting-switch">
+            <div>
+              <label for="s-warn-over-plan"><strong>Hint when booking more than planned</strong></label>
+              <p class="muted small">Shows a short note when an entry brings a project above the hours planned for it that day (here and in the terminal). Projects without planning that day never trigger it.</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="s-warn-over-plan">
+              <span class="track"><span class="thumb"></span></span>
+            </label>
           </div>
         </div>
 

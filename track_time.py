@@ -17,7 +17,7 @@ from rich.prompt import Prompt, Confirm
 from rich.text import Text
 from rich.table import Table
 
-from logic import TimeTracker, SynkError, parse_and_validate_time_input
+from logic import TimeTracker, SynkError, parse_and_validate_time_input, format_hours, split_planned_projects, over_plan_hours
 
 # --- WORKFLOW STEP FUNCTIONS ---
 def display_daily_entries(console, activities):
@@ -59,8 +59,50 @@ def display_daily_entries(console, activities):
     console.print(f"\n[bold]Total time booked: {total_hours:02d}:{total_minutes:02d}[/bold]")
 
 
-def ask_for_project(console, assigned_projects, default_project):
-    """Asks the user to select a project from a list."""
+def project_hours_note(hours, day_label):
+    """Returns ' (planned today: 4:00 / booked today: 1:30)' for a project, or '' if it has neither."""
+    if not hours or not (hours.get('planned') or hours.get('booked')):
+        return ""
+    return (f" [grey53](planned {day_label}: {format_hours(hours.get('planned', 0))}"
+            f" / booked {day_label}: {format_hours(hours.get('booked', 0))})[/grey53]")
+
+def fetch_day_hours(console, tracker, work_date, daily_entries):
+    """Planned vs booked hours per project; planning is optional, so errors only warn."""
+    try:
+        with console.status("[yellow]Fetching planning...[/yellow]"):
+            return tracker.get_day_hours_by_project(work_date, daily_entries)
+    except SynkError as e:
+        console.print(f"  [yellow]Could not load Moco planning, showing projects without it: {e}[/yellow]")
+        return {}
+
+def hide_unplanned_projects(console, tracker, work_date, projects, default_project):
+    """Applies the HIDE_UNPLANNED_PROJECTS setting; on any planning error all projects are kept."""
+    try:
+        with console.status("[yellow]Fetching this week's planning...[/yellow]"):
+            planned_ids = tracker.get_week_planned_project_ids(work_date)
+    except SynkError as e:
+        console.print(f"  [yellow]Could not load Moco planning, showing all projects: {e}[/yellow]")
+        return projects, default_project
+    return split_planned_projects(projects, default_project, planned_ids)
+
+def over_plan_note(project, duration_hours, day_hours, day_label):
+    """A gentle note if this entry books more on the project than planned for the day, else ''."""
+    hours = day_hours.get(project['id']) or {}
+    over = over_plan_hours(hours.get('planned', 0), hours.get('booked', 0), duration_hours)
+    if not over:
+        return ""
+    total = hours.get('booked', 0) + duration_hours
+    return (f"💡 [yellow]This brings {project['name']} to {format_hours(total)} {day_label}, "
+            f"{format_hours(over)} more than the {format_hours(hours['planned'])} planned.[/yellow]")
+
+def ask_for_project(console, assigned_projects, default_project, day_hours=None, day_label="today",
+                    all_projects=None, all_default=None):
+    """
+    Asks the user to select a project from a list.
+    If all_projects is longer than assigned_projects (unplanned projects hidden), 'a' shows them all.
+    """
+    day_hours = day_hours or {}
+    hidden_count = len(all_projects) - len(assigned_projects) if all_projects else 0
 
     project_prompt = Text("\n▶️ ", style="cyan", end="")
     project_prompt.append("What project did you work on?", style="bold")
@@ -77,12 +119,16 @@ def ask_for_project(console, assigned_projects, default_project):
         # Add a newline if the customer is different from the last one
         if last_customer is not None and customer != last_customer:
             console.print(f"-")
-        console.print(f"  [magenta][{i+1:>2}][/magenta] {customer} / {p['name']}")
+        console.print(f"  [magenta][{i+1:>2}][/magenta] {customer} / {p['name']}{project_hours_note(day_hours.get(p['id']), day_label)}")
         last_customer = customer
+    if hidden_count:
+        console.print(f"-\n  [magenta][ a][/magenta] [grey53]Show all projects ({hidden_count} not planned this week)[/grey53]")
     
     while True:
         try:
             choice_input = Prompt.ask("[bold]Project number[/bold]")
+            if hidden_count and choice_input.strip().lower() == "a":
+                return ask_for_project(console, all_projects, all_default, day_hours, day_label)
             if default_project and not choice_input:
                 selected_project_data = assigned_projects[0]
                 customer = selected_project_data.get('customer', {}).get('name', 'No Customer')
@@ -220,6 +266,17 @@ def ask_for_time(console, tracker, last_activity, project: dict = None):
     return start_time_str, end_time_str, duration_hours
 
 # --- SETUP AND VERIFICATION ---
+def parse_flag(value, default=False):
+    """Reads a true/false setting: true/yes/on/1 or false/no/off/0; empty or missing gives the default."""
+    value = (value or "").strip().lower()
+    if not value:
+        return default
+    return value in ("1", "true", "yes", "on")
+
+def env_flag(name, default=False):
+    """parse_flag() for an environment variable."""
+    return parse_flag(os.getenv(name), default)
+
 def setup_clients(console, is_preview=False):
     """Load environment variables, verify credentials, and initialize API clients."""
     load_dotenv()
@@ -229,6 +286,8 @@ def setup_clients(console, is_preview=False):
         "question_order": os.getenv("QUESTION_ORDER", "project,task,jira,comment,time").split(','),
         "default_task_name": os.getenv("DEFAULT_TASK_NAME"),
         "task_filter_regex": os.getenv("TASK_FILTER_REGEX"),
+        "hide_unplanned_projects": env_flag("HIDE_UNPLANNED_PROJECTS", default=True),
+        "warn_over_plan": env_flag("WARN_OVER_PLAN", default=True),
         "jira_instances": {},
     }
 
@@ -402,9 +461,17 @@ def main_loop(console: Console, config):
             console.print("\n[bold red]❌ No assigned projects with active tasks were found.[/bold red]")
             break
 
+        day_label = "today" if work_date == date.today() else f"on {work_date.strftime('%a %d %b')}"
+        all_projects, all_default = assigned_projects, default_project
+        if config.get("hide_unplanned_projects"):
+            assigned_projects, default_project = hide_unplanned_projects(console, tracker, work_date, all_projects, all_default)
+
+        day_hours = {}
         for step in config["question_order"]:
             if step == "project":
-                entry_data["selected_project"] = ask_for_project(console, assigned_projects, default_project)
+                day_hours = fetch_day_hours(console, tracker, work_date, daily_entries)
+                entry_data["selected_project"] = ask_for_project(console, assigned_projects, default_project, day_hours, day_label,
+                                                                 all_projects, all_default)
             elif step == "task":
                 if "selected_project" not in entry_data: console.print("[red]Error: Project must be selected before task.[/red]"); break
                 tasks, default_task = tracker.get_task_choices(entry_data["selected_project"])
@@ -453,6 +520,10 @@ def main_loop(console: Console, config):
         summary_text.append(f"Description: {description}", style="white")
         
         console.print(Panel(summary_text, title="[bold blue]Summary[/bold blue]", border_style="blue", expand=False))
+        if config.get("warn_over_plan"):
+            note = over_plan_note(entry_data['selected_project'], entry_data.get('duration_hours', 0), day_hours, day_label)
+            if note:
+                console.print(note)
 
         if Confirm.ask("\n[bold]💾 Save this entry?[/bold]", default=True):
             with console.status("[yellow]Saving...[/yellow]"):

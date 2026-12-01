@@ -152,6 +152,8 @@ main { padding: 20px 24px 40px; }
 }
 .panel-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
 .panel-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.setting-switch { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.setting-switch p { margin: 2px 0 0; }
 .total { text-align: right; }
 .total span { display: block; font-size: 12px; }
 .total strong { font: 650 26px/1.1 var(--font); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
@@ -291,6 +293,7 @@ input.invalid { border-color: var(--danger); }
 .preview .p-desc { color: var(--muted); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
 .preview.bad { background: var(--danger-weak); color: var(--danger); }
 .preview .p-warn { color: var(--warn); font-size: 12.5px; }
+.preview .p-hint { color: var(--warn); font-size: 12.5px; }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -359,7 +362,11 @@ input.invalid { border-color: var(--danger); }
 .day-filter .df-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty .chip { margin-top: 10px; }
 .pt-share { color: var(--muted); font: 12px var(--mono); font-variant-numeric: tabular-nums; }
-.pt-hours { font: 600 13px var(--mono); font-variant-numeric: tabular-nums; min-width: 44px; text-align: right; }
+.pt-hours { font: 600 13px var(--mono); font-variant-numeric: tabular-nums; min-width: 44px; text-align: right; white-space: nowrap; }
+/* "booked / planned": the planned part is quieter, and green once the plan is met. */
+.plan { font-weight: normal; color: var(--muted); }
+.plan.met { color: var(--ok); }
+.plan.over { color: var(--warn); }
 
 .table-scroll { overflow-x: auto; }
 .ptable { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -376,10 +383,11 @@ input.invalid { border-color: var(--danger); }
 .ptable tbody tr:hover { background: var(--surface-2); }
 
 /* Week table: comes after the generic .ptable rules so it can override them. */
-.wtable { table-layout: fixed; min-width: 800px; }  /* below this the .table-scroll wrapper scrolls */
+.wtable { table-layout: fixed; min-width: 850px; }  /* below this the .table-scroll wrapper scrolls */
 .wtable tr > :first-child { position: sticky; left: 0; z-index: 1; background: var(--surface); }
 .wtable col.c-day { width: 78px; }
-.wtable col.c-total { width: 76px; }
+.wtable col.c-total { width: 124px; }
+.wtable thead th.total-col .wk-name, .wtable thead th.total-col .wk-date { text-align: right; }
 .wtable .day-col, .wtable .wk-booked td, .wtable tbody td { padding-left: 8px; padding-right: 8px; }
 .wk-day {
   display: block; width: 100%; border: 0; background: none; padding: 0;
