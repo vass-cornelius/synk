@@ -176,6 +176,20 @@ function showBanner(kind, text, actions = []) {
 }
 function hideBanner() { $('#banner').classList.add('hidden'); }
 
+/* ---------------- launch screen ---------------- */
+
+function splashMsg(text) {
+  const el = $('#splash-msg');
+  if (el) el.textContent = text;
+}
+/** Fades out the launch screen; safe to call more than once. */
+function hideSplash() {
+  const el = $('#splash');
+  if (!el || el.classList.contains('out')) return;
+  el.classList.add('out');
+  setTimeout(() => el.remove(), 400);
+}
+
 /* ---------------- connection ---------------- */
 
 function renderConn() {
@@ -200,17 +214,20 @@ async function pollStatus() {
   try {
     state.status = await api('/api/status');
   } catch (e) {
+    hideSplash();
     showBanner('error', `Can't reach the Synk backend: ${e.message}`, [{ label: 'Retry', onClick: pollStatus }]);
     return;
   }
   renderConn();
   const st = state.status;
   if (st.connecting) {
+    splashMsg('Connecting to Moco and JIRA…');
     showBanner('info', 'Connecting to Moco and JIRA…');
     setTimeout(pollStatus, 700);
     return;
   }
   if (!st.connected) {
+    hideSplash();  // the banner and settings need to be seen
     showBanner('error', st.error || 'Not connected.', [
       { label: 'Retry', onClick: reconnect },
       { label: 'Open settings', onClick: () => switchView('settings') },
@@ -220,8 +237,9 @@ async function pollStatus() {
     return;
   }
   hideBanner();
-  loadCurrentView();
-  loadProjects();
+  splashMsg(state.view === 'week' ? 'Loading your week…' : 'Loading your day…');
+  // Keep the launch screen up until the view and the project list are filled in.
+  Promise.allSettled([loadCurrentView(), loadProjects()]).then(hideSplash);
   refreshReminder();
   if (!state.started) {
     state.started = true;
@@ -269,9 +287,10 @@ function step(dir) {
 }
 
 function loadCurrentView() {
-  if (!connected()) return;
-  if (state.view === 'day') loadDay();
-  else if (state.view === 'week') loadWeek();
+  if (!connected()) return Promise.resolve();
+  if (state.view === 'day') return loadDay();
+  if (state.view === 'week') return loadWeek();
+  return Promise.resolve();
 }
 
 /* ---------------- day view ---------------- */
@@ -680,6 +699,43 @@ function overPlanHint(r) {
   return `<span class="p-hint">This brings ${esc(plan.project)} to ${fmtHours(booked + r.hours)} h ${esc(when)}, ${fmtHours(over)} h more than the ${fmtHours(plan.hours)} h planned.</span>`;
 }
 
+/* ---------------- achievement ---------------- */
+
+/** True once the day's booked hours reach its planned total; days without planning never count. */
+function dayPlanMet(day) {
+  return !!(day && day.planned_total > 0 && day.total_hours >= day.planned_total - 1e-6);
+}
+
+/** A small burst and badge on the day total when an entry completes the day's planned hours. */
+function celebrateDayPlan() {
+  const anchor = $('.entries-panel .total');
+  if (!anchor) return;
+  $$('.achv', anchor).forEach(el => el.remove());
+  const host = document.createElement('div');
+  host.className = 'achv';
+  host.innerHTML = '<span class="achv-badge" role="status"><span class="achv-star" aria-hidden="true">★</span>Planned hours booked</span>';
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const n = 16;
+    for (let i = 0; i < n; i++) {
+      const bit = document.createElement('i');
+      const angle = (i / n) * 2 * Math.PI + Math.random() * 0.35;
+      const dist = 34 + Math.random() * 30;
+      bit.style.setProperty('--dx', `${Math.cos(angle) * dist}px`);
+      bit.style.setProperty('--dy', `${Math.sin(angle) * dist}px`);
+      bit.style.setProperty('--rot', `${Math.round(Math.random() * 360)}deg`);
+      bit.style.background = PALETTE[i % PALETTE.length];
+      bit.style.animationDelay = `${Math.round(Math.random() * 90)}ms`;
+      host.appendChild(bit);
+    }
+  }
+  anchor.appendChild(host);
+  anchor.classList.remove('achieved');
+  void anchor.offsetWidth;  // restart the pop if it is already running
+  anchor.classList.add('achieved');
+  clearTimeout(celebrateDayPlan.timer);
+  celebrateDayPlan.timer = setTimeout(() => { host.remove(); anchor.classList.remove('achieved'); }, 3200);
+}
+
 /* ---------------- save ---------------- */
 
 async function saveEntry(ev) {
@@ -699,6 +755,8 @@ async function saveEntry(ev) {
   if (!body.end) { $('#f-end').focus(); toast('When did you finish?', 'error'); return; }
   if (body.jira_key && !(await verifyJira())) { $('#f-jira').focus(); return; }
 
+  // Remember whether the day's plan was already met, to celebrate only the entry that completes it.
+  const before = state.day && state.day.date === body.date ? state.day : null;
   state.saving = true;
   const btn = $('#save-btn');
   btn.disabled = true;
@@ -718,6 +776,7 @@ async function saveEntry(ev) {
     state.preview = null;
     if (state.filter && state.filter.key !== String(body.project_id)) state.filter = null;
     await loadDay();
+    if (before && !dayPlanMet(before) && state.day && state.day.date === body.date && dayPlanMet(state.day)) celebrateDayPlan();
     loadProjects();
     refreshReminder(true);
     $('#f-jira').focus();
@@ -1061,3 +1120,5 @@ bind();
 setDate(state.date);
 $('#preview').innerHTML = '<span class="muted">Enter start and end (e.g. <b>1730</b>) or hours (e.g. <b>1.5</b>).</span>';
 pollStatus();
+// Never trap the user behind the launch screen: after a while, show the app (its banner says what's still going on).
+setTimeout(hideSplash, 15000);

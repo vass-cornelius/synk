@@ -75,7 +75,9 @@ LAUNCHER
 } > "$BUNDLE/Contents/MacOS/Synk"
 chmod +x "$BUNDLE/Contents/MacOS/Synk"
 
-cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
+# The version comes from app/version.py (also shown in the window title).
+VERSION="$("$VENV/bin/python" "$APP_DIR/version.py")"
+cat > "$BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -83,8 +85,8 @@ cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Synk</string>
   <key>CFBundleDisplayName</key><string>Synk</string>
   <key>CFBundleIdentifier</key><string>local.synk.app</string>
-  <key>CFBundleVersion</key><string>1.2</string>
-  <key>CFBundleShortVersionString</key><string>1.2</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>Synk</string>
   <key>CFBundleIconFile</key><string>Synk</string>
@@ -102,9 +104,18 @@ fi
 touch "$BUNDLE"
 
 if [ "${1:-}" = "--install" ]; then
+  INSTALLED="$HOME/Applications/Synk.app"
+  LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
   mkdir -p "$HOME/Applications"
-  rm -rf "$HOME/Applications/Synk.app"
-  cp -R "$BUNDLE" "$HOME/Applications/Synk.app"
+  rm -rf "$INSTALLED"
+  # Move (not copy) the bundle, so Spotlight finds a single Synk.app instead of
+  # one in ~/Applications and a second one in app/dist.
+  "$LSREGISTER" -u "$BUNDLE" >/dev/null 2>&1 || true
+  mv "$BUNDLE" "$INSTALLED"
+  rmdir "$DIST" 2>/dev/null || true
+  # Tell Launch Services and Spotlight about it right away, rather than whenever they notice.
+  "$LSREGISTER" -f "$INSTALLED" >/dev/null 2>&1 || true
+  mdimport "$INSTALLED" >/dev/null 2>&1 || true
   echo "✅ Installed to ~/Applications/Synk.app (find it with ⌘-Space → Synk)"
 else
   echo "✅ Built $BUNDLE"

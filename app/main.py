@@ -22,11 +22,13 @@ if str(APP_DIR) not in sys.path:
 
 from service import ROOT_DIR, STATE_DIR, AppState, Reminder, SynkService  # noqa: E402
 from server import SynkServer  # noqa: E402
+from version import APP_VERSION  # noqa: E402
 
 INSTANCE_LOCK = STATE_DIR / "instance.lock"
 INSTANCE_INFO = STATE_DIR / "instance.json"
 
 ICON_PATHS = [
+    Path.home() / "Applications" / "Synk.app" / "Contents" / "Resources" / "Synk.icns",  # --install moves it here
     APP_DIR / "dist" / "Synk.app" / "Contents" / "Resources" / "Synk.icns",
     APP_DIR / "static" / "icon.png",
 ]
@@ -165,12 +167,12 @@ def main() -> None:
 
     _macos_branding()
     window = webview.create_window(
-        "Synk",
+        f"Synk (v{APP_VERSION})",
         server.url,
         width=1240,
         height=820,
         min_size=(960, 620),
-        background_color="#F7F7FA",
+        background_color="#F5F5F8",  # same as --bg in app.css, so the launch screen appears without a flash
         text_select=True,
     )
     server.on_focus = lambda: _focus_window(window)

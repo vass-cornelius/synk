@@ -63,6 +63,35 @@ body {
 }
 h1, h2 { margin: 0; letter-spacing: -0.01em; }
 h1 { font-size: 22px; font-weight: 650; }
+
+/* ---------- launch screen ---------- */
+.splash {
+  position: fixed; inset: 0; z-index: 100;
+  display: grid; place-items: center;
+  background: var(--bg);
+  transition: opacity .35s ease, visibility .35s;
+  animation: splash-failsafe .35s ease 20s forwards;  /* hides it even if app.js never runs */
+}
+@keyframes splash-failsafe { to { opacity: 0; visibility: hidden; pointer-events: none; } }
+.splash.out { opacity: 0; visibility: hidden; pointer-events: none; }
+.splash-inner { display: flex; flex-direction: column; align-items: center; gap: 12px; animation: splash-in .4s ease-out both; }
+.splash.out .splash-inner { transform: scale(.97); transition: transform .35s ease; }
+.splash-logo { width: 64px; height: 64px; filter: drop-shadow(0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent)); }
+.splash-arcs { transform-origin: 32px 32px; animation: splash-spin 1.4s cubic-bezier(.6, .1, .4, .9) infinite; }
+.splash-name { font-weight: 700; font-size: 20px; letter-spacing: -0.02em; }
+.splash-bar { position: relative; width: 140px; height: 3px; border-radius: 3px; background: var(--surface-3); overflow: hidden; }
+.splash-bar span {
+  position: absolute; inset: 0 auto 0 0; width: 40%; border-radius: 3px; background: var(--accent);
+  animation: splash-slide 1.2s ease-in-out infinite;
+}
+.splash-msg { color: var(--muted); font-size: 12.5px; min-height: 1.45em; }
+@keyframes splash-in { from { opacity: 0; transform: translateY(6px); } }
+@keyframes splash-spin { to { transform: rotate(360deg); } }
+@keyframes splash-slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+@media (prefers-reduced-motion: reduce) {
+  .splash-inner, .splash-arcs { animation: none; }
+  .splash-bar span { animation: none; width: 100%; opacity: .5; }
+}
 h2 { font-size: 15px; font-weight: 650; }
 p { margin: 4px 0 0; }
 .muted { color: var(--muted); }
@@ -157,6 +186,40 @@ main { padding: 20px 24px 40px; }
 .total { text-align: right; }
 .total span { display: block; font-size: 12px; }
 .total strong { font: 650 26px/1.1 var(--font); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+
+/* Achievement: the entry that completes the day's planned hours. */
+.total { position: relative; }
+.total.achieved strong { display: inline-block; color: var(--ok); animation: achv-pop .6s cubic-bezier(.3, 1.6, .5, 1); }
+.achv { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
+.achv i {
+  position: absolute; left: calc(100% - 34px); top: 30px; width: 6px; height: 9px; border-radius: 2px; opacity: 0;
+  animation: achv-burst .9s cubic-bezier(.15, .7, .3, 1) forwards;
+}
+.total .achv-badge {
+  position: absolute; right: 0; top: calc(100% + 6px); white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px 4px 8px; border-radius: 999px;
+  background: var(--ok-weak); color: var(--ok); font: 600 12px var(--font);
+  box-shadow: var(--shadow); animation: achv-badge 3.2s ease forwards;
+}
+.total .achv-star { display: inline-block; animation: achv-spin .8s ease-out; }
+@keyframes achv-pop { 0% { transform: scale(1); } 40% { transform: scale(1.22); } 100% { transform: scale(1); } }
+@keyframes achv-burst {
+  0% { opacity: 1; transform: translate(0, 0) rotate(0) scale(.6); }
+  70% { opacity: 1; }
+  100% { opacity: 0; transform: translate(var(--dx), calc(var(--dy) + 14px)) rotate(var(--rot)) scale(1); }
+}
+@keyframes achv-badge {
+  0% { opacity: 0; transform: translateY(-4px) scale(.9); }
+  8%, 85% { opacity: 1; transform: none; }
+  100% { opacity: 0; transform: translateY(-2px); }
+}
+@keyframes achv-spin { from { transform: rotate(-180deg) scale(.4); } to { transform: none; } }
+@keyframes achv-fade { to { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .total.achieved strong, .total .achv-star { animation: none; }
+  .total .achv-badge { animation: achv-fade 3.2s step-end forwards; }
+}
 
 .day-layout {
   display: grid; gap: 20px; align-items: start;

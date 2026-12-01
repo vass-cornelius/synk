@@ -8,6 +8,30 @@
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
+  <!-- Launch screen: covers the app until the first data is in (see hideSplash in app.js). -->
+  <div class="splash" id="splash" role="status" aria-live="polite">
+    <div class="splash-inner">
+      <svg class="splash-logo" viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <linearGradient id="splash-g" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#6d63ff"/>
+            <stop offset="1" stop-color="#3a2fb8"/>
+          </linearGradient>
+        </defs>
+        <rect width="64" height="64" rx="14" fill="url(#splash-g)"/>
+        <circle cx="32" cy="32" r="17" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="5"/>
+        <g class="splash-arcs">
+          <path d="M32 15a17 17 0 0 1 16.2 11.8" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+          <path d="M32 49a17 17 0 0 1-16.2-11.8" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+        </g>
+        <path d="M32 24v9l6 4" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div class="splash-name">Synk</div>
+      <div class="splash-bar" aria-hidden="true"><span></span></div>
+      <div class="splash-msg" id="splash-msg">Starting…</div>
+    </div>
+  </div>
+
   <header class="topbar">
     <div class="brand">
       <img src="icon.svg" alt="" width="26" height="26">
