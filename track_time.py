@@ -17,7 +17,7 @@ from rich.prompt import Prompt, Confirm
 from rich.text import Text
 from rich.table import Table
 
-from logic import TimeTracker, SynkError, parse_and_validate_time_input, format_hours, split_planned_projects, over_plan_hours
+from logic import TimeTracker, SynkError, parse_and_validate_time_input, parse_work_date_input, MAX_DAYS_BACK, format_hours, split_planned_projects, over_plan_hours
 
 # --- WORKFLOW STEP FUNCTIONS ---
 def display_daily_entries(console, activities):
@@ -434,15 +434,11 @@ def main_loop(console: Console, config):
     tracker = TimeTracker(config)
 
     while True:
-        date_input = Prompt.ask("▶️ Enter date ([bold]YYYY-MM-DD[/bold]), or leave empty for today")
-        if not date_input:
-            work_date = date.today()
+        date_input = Prompt.ask(f"▶️ Enter date ([bold]YYYY-MM-DD[/bold], or [bold]-1[/bold] to [bold]-{MAX_DAYS_BACK}[/bold] for days ago), or leave empty for today")
+        work_date = parse_work_date_input(date_input)
+        if work_date:
             break
-        try:
-            work_date = date.fromisoformat(date_input)
-            break
-        except ValueError:
-            console.print("  [red]Invalid date format. Please try again.[/red]")
+        console.print(f"  [red]Invalid date. Use YYYY-MM-DD or -1 to -{MAX_DAYS_BACK}. Please try again.[/red]")
 
     console.print(f"\n[bold]🗓️  Entries for {work_date.strftime('%A, %Y-%m-%d')}:[/bold]")
     with console.status("[yellow]Fetching existing entries...[/yellow]"):

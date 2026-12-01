@@ -109,6 +109,8 @@ Or press CMD+Spacebar and type `start-synk`. You can also run it in Terminal, in
 ./venv/bin/python track_time.py
 ```
 
+When asked for a date, press Enter for today, type `-1` for yesterday, `-2` for two days ago and so on (up to `-7`), or enter a date as `YYYY-MM-DD`.
+
 Add `-t` to see today's entries (`-t1` for yesterday) or `-w` for this week (`-w1` for last week).
 
 **Reminders:** the app has a built-in reminder, so you don't need the watcher while the app is open. Reminders use `terminal-notifier`, an Intel program that needs Rosetta on Apple Silicon Macs. The app falls back to *Script Editor* notifications without Rosetta; the watcher doesn't.

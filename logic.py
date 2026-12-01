@@ -137,6 +137,28 @@ def parse_and_validate_time_input(time_str: str) -> Optional[str]:
     return None
 
 
+MAX_DAYS_BACK = 7
+
+def parse_work_date_input(date_str: str, today: Optional[date] = None) -> Optional[date]:
+    """
+    Parses the date prompt answer: empty for today, "-1".."-7" for that many
+    days ago, or a YYYY-MM-DD date. Returns None if the input is invalid.
+    """
+    today = today or date.today()
+    date_str = date_str.strip()
+    if not date_str:
+        return today
+    if re.fullmatch(r"-\d+", date_str):
+        days_ago = int(date_str[1:])
+        if 1 <= days_ago <= MAX_DAYS_BACK:
+            return today - timedelta(days=days_ago)
+        return None
+    try:
+        return date.fromisoformat(date_str)
+    except ValueError:
+        return None
+
+
 class TimeTracker:
     """Encapsulates the business logic for time tracking."""
 
