@@ -176,6 +176,20 @@ function showBanner(kind, text, actions = []) {
 }
 function hideBanner() { $('#banner').classList.add('hidden'); }
 
+/* ---------------- launch screen ---------------- */
+
+function splashMsg(text) {
+  const el = $('#splash-msg');
+  if (el) el.textContent = text;
+}
+/** Fades out the launch screen; safe to call more than once. */
+function hideSplash() {
+  const el = $('#splash');
+  if (!el || el.classList.contains('out')) return;
+  el.classList.add('out');
+  setTimeout(() => el.remove(), 400);
+}
+
 /* ---------------- connection ---------------- */
 
 function renderConn() {
@@ -200,17 +214,20 @@ async function pollStatus() {
   try {
     state.status = await api('/api/status');
   } catch (e) {
+    hideSplash();
     showBanner('error', `Can't reach the Synk backend: ${e.message}`, [{ label: 'Retry', onClick: pollStatus }]);
     return;
   }
   renderConn();
   const st = state.status;
   if (st.connecting) {
+    splashMsg('Connecting to Moco and JIRA…');
     showBanner('info', 'Connecting to Moco and JIRA…');
     setTimeout(pollStatus, 700);
     return;
   }
   if (!st.connected) {
+    hideSplash();  // the banner and settings need to be seen
     showBanner('error', st.error || 'Not connected.', [
       { label: 'Retry', onClick: reconnect },
       { label: 'Open settings', onClick: () => switchView('settings') },
@@ -220,8 +237,9 @@ async function pollStatus() {
     return;
   }
   hideBanner();
-  loadCurrentView();
-  loadProjects();
+  splashMsg(state.view === 'week' ? 'Loading your week…' : 'Loading your day…');
+  // Keep the launch screen up until the view and the project list are filled in.
+  Promise.allSettled([loadCurrentView(), loadProjects()]).then(hideSplash);
   refreshReminder();
   if (!state.started) {
     state.started = true;
@@ -269,9 +287,10 @@ function step(dir) {
 }
 
 function loadCurrentView() {
-  if (!connected()) return;
-  if (state.view === 'day') loadDay();
-  else if (state.view === 'week') loadWeek();
+  if (!connected()) return Promise.resolve();
+  if (state.view === 'day') return loadDay();
+  if (state.view === 'week') return loadWeek();
+  return Promise.resolve();
 }
 
 /* ---------------- day view ---------------- */
@@ -1101,3 +1120,5 @@ bind();
 setDate(state.date);
 $('#preview').innerHTML = '<span class="muted">Enter start and end (e.g. <b>1730</b>) or hours (e.g. <b>1.5</b>).</span>';
 pollStatus();
+// Never trap the user behind the launch screen: after a while, show the app (its banner says what's still going on).
+setTimeout(hideSplash, 15000);

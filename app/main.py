@@ -172,7 +172,7 @@ def main() -> None:
         width=1240,
         height=820,
         min_size=(960, 620),
-        background_color="#F7F7FA",
+        background_color="#F5F5F8",  # same as --bg in app.css, so the launch screen appears without a flash
         text_select=True,
     )
     server.on_focus = lambda: _focus_window(window)

@@ -63,6 +63,35 @@ body {
 }
 h1, h2 { margin: 0; letter-spacing: -0.01em; }
 h1 { font-size: 22px; font-weight: 650; }
+
+/* ---------- launch screen ---------- */
+.splash {
+  position: fixed; inset: 0; z-index: 100;
+  display: grid; place-items: center;
+  background: var(--bg);
+  transition: opacity .35s ease, visibility .35s;
+  animation: splash-failsafe .35s ease 20s forwards;  /* hides it even if app.js never runs */
+}
+@keyframes splash-failsafe { to { opacity: 0; visibility: hidden; pointer-events: none; } }
+.splash.out { opacity: 0; visibility: hidden; pointer-events: none; }
+.splash-inner { display: flex; flex-direction: column; align-items: center; gap: 12px; animation: splash-in .4s ease-out both; }
+.splash.out .splash-inner { transform: scale(.97); transition: transform .35s ease; }
+.splash-logo { width: 64px; height: 64px; filter: drop-shadow(0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent)); }
+.splash-arcs { transform-origin: 32px 32px; animation: splash-spin 1.4s cubic-bezier(.6, .1, .4, .9) infinite; }
+.splash-name { font-weight: 700; font-size: 20px; letter-spacing: -0.02em; }
+.splash-bar { position: relative; width: 140px; height: 3px; border-radius: 3px; background: var(--surface-3); overflow: hidden; }
+.splash-bar span {
+  position: absolute; inset: 0 auto 0 0; width: 40%; border-radius: 3px; background: var(--accent);
+  animation: splash-slide 1.2s ease-in-out infinite;
+}
+.splash-msg { color: var(--muted); font-size: 12.5px; min-height: 1.45em; }
+@keyframes splash-in { from { opacity: 0; transform: translateY(6px); } }
+@keyframes splash-spin { to { transform: rotate(360deg); } }
+@keyframes splash-slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+@media (prefers-reduced-motion: reduce) {
+  .splash-inner, .splash-arcs { animation: none; }
+  .splash-bar span { animation: none; width: 100%; opacity: .5; }
+}
 h2 { font-size: 15px; font-weight: 650; }
 p { margin: 4px 0 0; }
 .muted { color: var(--muted); }
