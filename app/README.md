@@ -62,7 +62,7 @@ app/
 ├── static/           # the UI (HTML/CSS/JS, no build step)
 ├── tools/make_icon.py
 ├── build_macos_app.sh
-└── tests/            # ./venv/bin/python -m pytest app/tests
+└── tests/            # pip install -r requirements-dev.txt, then ./venv/bin/python -m pytest app/tests
 ```
 
 The app keeps its own files in `app/.state/` (ignored by git): reminder preferences, a backup of `.env` from before your last settings change, and `app.log`.
