@@ -197,6 +197,34 @@ def test_projects_payload_uses_original_sorting_and_defaults(service):
     assert out["projects"][0]["default_task_id"] == 100
 
 
+OTHER = {**PROJECT, "id": 2, "name": "Intranet"}
+
+
+def test_projects_hide_unplanned_flags_projects_and_default(service):
+    service.tracker.get_project_choices = MagicMock(return_value=([OTHER, PROJECT], OTHER))
+    service.tracker.get_last_activity = MagicMock(return_value=None)
+    service.tracker.get_week_planned_project_ids = MagicMock(return_value={1})
+    out = service.projects(date(2026, 11, 30))
+    assert [p["hidden"] for p in out["projects"]] == [False, False]  # setting off: nothing hidden
+    assert out["default_project_id"] == 2
+
+    service.config["hide_unplanned_projects"] = True
+    out = service.projects(date(2026, 11, 30), refresh=True)
+    assert {p["id"]: p["hidden"] for p in out["projects"]} == {2: True, 1: False}
+    assert out["default_project_id"] is None and out["all_default_project_id"] == 2
+    assert service._project(2, date(2026, 11, 30)) is OTHER  # hidden projects can still be booked
+
+
+def test_projects_hide_unplanned_shows_all_when_planning_fails(service):
+    service.config["hide_unplanned_projects"] = True
+    service.tracker.get_project_choices = MagicMock(return_value=([OTHER, PROJECT], OTHER))
+    service.tracker.get_last_activity = MagicMock(return_value=None)
+    service.tracker.get_week_planned_project_ids = MagicMock(side_effect=SynkError("403"))
+    out = service.projects(date(2026, 11, 30))
+    assert not any(p["hidden"] for p in out["projects"])
+    assert out["default_project_id"] == 2 and "403" in out["planning_error"]
+
+
 def test_save_entry_builds_original_entry_data(service):
     service._project_by_id[1] = PROJECT
     service.tracker.save_entry = MagicMock()
@@ -270,6 +298,7 @@ def test_save_settings_keeps_secrets_comments_and_unknown_keys(service, monkeypa
                   "token": "", "keys": "proj,ops"}],
         "default_task_name": r"^CH:\s*Main", "task_filter_regex": "", "min_duration_minutes": "15",
         "max_duration_minutes": "", "duration_rounding_increment": "0,25", "project_duration_rules": rules,
+        "hide_unplanned_projects": True,
     })
     text = service.env_path.read_text()
     assert '# old: MOCO_API_KEY="ancient"' in text
@@ -282,6 +311,8 @@ def test_save_settings_keeps_secrets_comments_and_unknown_keys(service, monkeypa
     assert values["DEFAULT_TASK_NAME"] == r"^CH:\s*Main"
     assert values["DURATION_ROUNDING_INCREMENT"] == "0.25"
     assert json.loads(values["PROJECT_DURATION_RULES"]) == json.loads(rules)
+    assert values["HIDE_UNPLANNED_PROJECTS"] == "true"
+    assert service.get_settings()["hide_unplanned_projects"] is True
     assert (service.state_dir / "env.backup").read_text() == ENV_SAMPLE
     assert oct(os.stat(service.env_path).st_mode & 0o777) == "0o600"
 

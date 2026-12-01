@@ -80,6 +80,25 @@ def planned_hours_by_day(entries: List[Dict[str, Any]], start: date, end: date) 
                 per_project[project_id] = per_project.get(project_id, 0) + hours
     return out
 
+def split_planned_projects(projects: List[Dict[str, Any]], default_project: Optional[Dict[str, Any]],
+                           planned_ids: set) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """
+    Keeps only the projects in planned_ids (order unchanged) for the "hide unplanned projects" setting.
+    The default project is dropped if it is hidden. If nothing at all would be left (no planning
+    this week), all projects are kept so the selection is never empty.
+    """
+    visible = [p for p in projects if p.get('id') in planned_ids]
+    if not visible:
+        return projects, default_project
+    if default_project is not None and default_project.get('id') not in planned_ids:
+        default_project = None
+    return visible, default_project
+
+def week_bounds(day: date) -> Tuple[date, date]:
+    """Monday and Sunday of the week that contains day."""
+    monday = day - timedelta(days=day.weekday())
+    return monday, monday + timedelta(days=6)
+
 def booked_hours_by_project(activities: List[Dict[str, Any]]) -> Dict[int, float]:
     """Sums the hours of Moco activities per project id."""
     out: Dict[int, float] = {}
@@ -158,6 +177,12 @@ class TimeTracker:
             if len(batch) < self.PLANNING_PAGE_SIZE:
                 break
         return entries
+
+    def get_week_planned_project_ids(self, work_date: date) -> set:
+        """Ids of the projects the user is planned on in the week (Mon-Sun) of work_date."""
+        monday, sunday = week_bounds(work_date)
+        per_day = planned_hours_by_day(self.get_planning_entries(monday, sunday), monday, sunday)
+        return {pid for hours in per_day.values() for pid in hours}
 
     def get_day_hours_by_project(self, work_date: date, activities: List[Dict[str, Any]]) -> Dict[int, Dict[str, float]]:
         """Planned (from Moco planning) and booked hours per project id for one day."""

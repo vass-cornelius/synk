@@ -27,6 +27,7 @@ const state = {
   seq: { day: 0, week: 0, projects: 0, preview: 0, jira: 0 },
   reminder: null,
   filter: null,       // day view: { key, project, customer, color } to show one project only
+  showAllProjects: false,  // entry form: also list projects hidden because they aren't planned this week
   started: false,
 };
 
@@ -480,10 +481,16 @@ function currentProject() {
   return state.projects ? state.projects.projects.find(p => String(p.id) === id) : null;
 }
 
+const SHOW_ALL = '__all', ONLY_PLANNED = '__planned';
+
 function renderProjects() {
   const sel = $('#f-project');
   const previous = sel.dataset.chosen || '';
-  const { projects, default_project_id } = state.projects;
+  const all = state.projects.projects;
+  const hiddenCount = all.filter(p => p.hidden).length;
+  const showAll = state.showAllProjects || !hiddenCount;
+  const projects = showAll ? all : all.filter(p => !p.hidden);
+  const default_project_id = hiddenCount && showAll ? state.projects.all_default_project_id : state.projects.default_project_id;
   if (!projects.length) {
     sel.innerHTML = '<option value="">No assigned projects with active tasks</option>';
     renderTasks();
@@ -502,6 +509,11 @@ function renderProjects() {
       html += `<option value="${p.id}">${esc(p.name)}${star}</option>`;
     }
     html += '</optgroup>';
+  }
+  if (hiddenCount) {
+    html += showAll
+      ? `<optgroup label="──────────"><option value="${ONLY_PLANNED}">Only projects planned this week</option></optgroup>`
+      : `<optgroup label="──────────"><option value="${SHOW_ALL}">Show all projects (${hiddenCount} not planned this week)…</option></optgroup>`;
   }
   sel.innerHTML = html;
   const ids = projects.map(p => String(p.id));
@@ -816,6 +828,7 @@ async function loadSettings() {
     s.jira.forEach(addJiraInstance);
     $('#s-default-task').value = s.default_task_name;
     $('#s-task-filter').value = s.task_filter_regex;
+    $('#s-hide-unplanned').checked = !!s.hide_unplanned_projects;
     $('#s-min').value = s.min_duration_minutes;
     $('#s-max').value = s.max_duration_minutes;
     $('#s-rounding').value = s.duration_rounding_increment;
@@ -841,6 +854,7 @@ async function saveSettings(ev) {
     jira,
     default_task_name: $('#s-default-task').value.trim(),
     task_filter_regex: $('#s-task-filter').value.trim(),
+    hide_unplanned_projects: $('#s-hide-unplanned').checked,
     min_duration_minutes: $('#s-min').value.trim(),
     max_duration_minutes: $('#s-max').value.trim(),
     duration_rounding_increment: $('#s-rounding').value.trim(),
@@ -917,6 +931,12 @@ function bind() {
   $('#conn-pill').addEventListener('click', reconnect);
 
   $('#f-project').addEventListener('change', e => {
+    if (e.target.value === SHOW_ALL || e.target.value === ONLY_PLANNED) {
+      state.showAllProjects = e.target.value === SHOW_ALL;
+      renderProjects();  // keeps the previous choice when it is still listed
+      e.target.focus();
+      return;
+    }
     e.target.dataset.chosen = e.target.value;
     renderTasks(true);
     schedulePreview();

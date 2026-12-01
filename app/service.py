@@ -35,6 +35,7 @@ from logic import (  # noqa: E402  (original business logic, reused as-is)
     moco_get,
     parse_and_validate_time_input,
     planned_hours_by_day,
+    split_planned_projects,
 )
 
 ENV_PATH = ROOT_DIR / ".env"
@@ -436,6 +437,18 @@ class SynkService:
 
         last = tracker.get_last_activity(day)
         projects, default_project = tracker.get_project_choices(day, last)
+        # "Only show projects planned this week": hidden projects stay in the list, flagged,
+        # so the UI can still offer them via "Show all projects".
+        visible_ids = {p["id"] for p in projects}
+        visible_default = default_project
+        planning_error = None
+        if (self.config or {}).get("hide_unplanned_projects"):
+            try:
+                planned_ids = tracker.get_week_planned_project_ids(day)
+                visible, visible_default = split_planned_projects(projects, default_project, planned_ids)
+                visible_ids = {p["id"] for p in visible}
+            except Exception as e:  # planning is optional: show everything
+                planning_error = str(e)
         out = []
         for project in projects:
             self._project_by_id[project["id"]] = project
@@ -452,10 +465,13 @@ class SynkService:
                 "tasks": [{"id": t["id"], "name": t["display_name"].strip(),
                            "billable": t.get("billable", True)} for t in tasks],
                 "default_task_id": default_task["id"] if default_task else None,
+                "hidden": project["id"] not in visible_ids,
             })
         payload = {
             "projects": out,
-            "default_project_id": default_project["id"] if default_project else None,
+            "default_project_id": visible_default["id"] if visible_default else None,
+            "all_default_project_id": default_project["id"] if default_project else None,
+            "planning_error": planning_error,
         }
         self._projects_cache[key] = payload
         return payload
@@ -581,6 +597,7 @@ class SynkService:
             } for name in instances],
             "default_task_name": get("DEFAULT_TASK_NAME"),
             "task_filter_regex": get("TASK_FILTER_REGEX"),
+            "hide_unplanned_projects": get("HIDE_UNPLANNED_PROJECTS").strip().lower() in ("1", "true", "yes", "on"),
             "min_duration_minutes": get("MIN_DURATION_MINUTES"),
             "max_duration_minutes": get("MAX_DURATION_MINUTES"),
             "duration_rounding_increment": get("DURATION_ROUNDING_INCREMENT"),
@@ -632,6 +649,8 @@ class SynkService:
                 except re.error as e:
                     raise ApiError(f"{key} is not a valid regex: {e}")
             updates[key] = value
+
+        updates["HIDE_UNPLANNED_PROJECTS"] = "true" if data.get("hide_unplanned_projects") else "false"
 
         for field, key in (("min_duration_minutes", "MIN_DURATION_MINUTES"), ("max_duration_minutes", "MAX_DURATION_MINUTES")):
             value = text(field)

@@ -152,6 +152,8 @@ main { padding: 20px 24px 40px; }
 }
 .panel-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
 .panel-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.setting-switch { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+.setting-switch p { margin: 2px 0 0; }
 .total { text-align: right; }
 .total span { display: block; font-size: 12px; }
 .total strong { font: 650 26px/1.1 var(--font); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }

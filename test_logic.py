@@ -224,3 +224,48 @@ def test_project_hours_note():
     assert track_time.project_hours_note({"planned": 0, "booked": 0}, "today") == ""
     note = track_time.project_hours_note({"planned": 4, "booked": 1.5}, "today")
     assert "planned today: 4:00 / booked today: 1:30" in note
+
+
+# --- Hiding projects that aren't planned this week ---
+
+from logic import split_planned_projects
+
+
+def test_split_planned_projects_keeps_order_and_drops_hidden_default():
+    a, b, c = {"id": 1}, {"id": 2}, {"id": 3}
+    assert split_planned_projects([a, b, c], a, {1, 3}) == ([a, c], a)
+    assert split_planned_projects([b, a, c], b, {1, 3}) == ([a, c], None)
+    # Nothing planned this week: keep everything instead of an empty list.
+    assert split_planned_projects([a, b], a, set()) == ([a, b], a)
+    assert split_planned_projects([a, b], a, {99}) == ([a, b], a)
+
+
+def test_get_week_planned_project_ids_uses_monday_to_sunday(tracker):
+    with patch("logic.moco_get", return_value=[_plan(1, "2026-12-01", "2026-12-01", 4),
+                                                _plan(2, "2026-12-03", "2026-12-04", 2)]) as moco_get:
+        ids = tracker.get_week_planned_project_ids(date(2026, 12, 3))
+    assert ids == {1, 2}
+    assert moco_get.call_args.kwargs["params"]["period"] == "2026-11-30:2026-12-06"
+
+
+def test_ask_for_project_offers_show_all():
+    a = {"id": 1, "name": "A", "customer": {"name": "X"}}
+    b = {"id": 2, "name": "B", "customer": {"name": "X"}}
+    console = MagicMock()
+    # 'a' switches to the full list; "2" then picks the second project of that list.
+    with patch.object(track_time.Prompt, "ask", side_effect=["a", "2"]):
+        chosen = track_time.ask_for_project(console, [a], None, all_projects=[a, b], all_default=None)
+    assert chosen is b
+    printed = " ".join(str(c.args[0]) for c in console.print.call_args_list if c.args)
+    assert "Show all projects (1 not planned this week)" in printed
+    # Without hidden projects, 'a' is not a valid answer and no show-all line is printed.
+    console = MagicMock()
+    with patch.object(track_time.Prompt, "ask", side_effect=["a", "1"]):
+        assert track_time.ask_for_project(console, [a, b], None, all_projects=[a, b]) is a
+    assert not any("Show all" in str(c.args[0]) for c in console.print.call_args_list if c.args)
+
+
+def test_env_flag(monkeypatch):
+    for value, expected in [("true", True), ("Yes", True), ("1", True), ("false", False), ("", False)]:
+        monkeypatch.setenv("SYNK_TEST_FLAG", value)
+        assert track_time.env_flag("SYNK_TEST_FLAG") is expected
