@@ -25,7 +25,7 @@ Each person installs Synk on their own Mac. It takes about a minute.
    The Python 3.9 that comes with macOS's developer tools also works.
 2. **Get Synk with git** (recommended over the release zip, so that `git pull` updates it later):
    ```bash
-   git clone git@github.com:vass-cornelius/synk.git ~/synk
+   git clone https://github.com/vass-cornelius/synk.git ~/synk
    ```
 3. **Build and install the app:**
    ```bash
