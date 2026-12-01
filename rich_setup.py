@@ -101,7 +101,13 @@ PROJECT_DURATION_RULES=''
             sys.exit(1)
 
     make_scripts_executable(console)
-    console.print(Panel.fit("\n🎉 [bold green]Setup Complete![/bold green] 🎉\nYou can now use the `start-synk.command` and `start-watcher.command` files."))
+    console.print(Panel.fit(
+        "\n🎉 [bold green]Setup Complete![/bold green] 🎉\n"
+        "You can now use the `start-synk.command` and `start-watcher.command` files.\n\n"
+        "Prefer a window? Install the Synk desktop app with:\n"
+        "  [bold]./app/build_macos_app.sh --install[/bold]\n"
+        "It uses the same settings, so you won't have to enter them again."
+    ))
 
 def make_scripts_executable(console):
     """Makes .command files executable."""

@@ -1,12 +1,14 @@
 # 🚀 Synk
 
-A lightning-fast command-line tool for tracking your time in Moco and JIRA. Spend less time logging, more time working.
+A lightning-fast macOS app and command-line tool for tracking your time in Moco and JIRA. Spend less time logging, more time working.
 
 ## What is this?
 
-Synk is a Python-based, beautiful and clear command-line interface that asks you a series of questions in your terminal 
-and uses your answers to create time entries in Moco and log work in JIRA simultaneously. It's designed to be efficient, 
-smart, and straightforward to use.
+Synk creates time entries in Moco and logs work in JIRA at the same time, from one quick entry. It's designed to be
+efficient, smart, and straightforward to use. You can use it in two ways, side by side:
+
+* **Desktop app**: a macOS window with a day timeline, a week view, in-app settings and a built-in reminder.
+* **Command-line tool**: a clear, interactive terminal tool that asks you a few questions and books your answers.
 
 ## Highlights
 
