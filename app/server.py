@@ -62,6 +62,16 @@ class SynkServer:
             r.poke()
             return result
 
+        def update(q, b):
+            result = s.update_entry(b)
+            r.poke()
+            return result
+
+        def delete(q, b):
+            result = s.delete_entry(b)
+            r.poke()
+            return result
+
         def focus(q, b):
             if self.on_focus:
                 self.on_focus()
@@ -81,6 +91,8 @@ class SynkServer:
                 b.get("start", ""), b.get("end", ""), b.get("project_id"),
                 parse_day(b.get("date")), b.get("jira_key"), b.get("comment")),
             ("POST", "/api/entries"): save,
+            ("POST", "/api/entries/update"): update,
+            ("POST", "/api/entries/delete"): delete,
             ("GET", "/api/jira/recent"): lambda q, b: {"issues": s.jira_recent()},
             ("GET", "/api/jira/verify"): lambda q, b: s.jira_verify(q.get("key", "")),
             ("GET", "/api/settings"): lambda q, b: s.get_settings(),

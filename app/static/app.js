@@ -28,6 +28,7 @@ const state = {
   reminder: null,
   filter: null,       // day view: { key, project, customer, color } to show one project only
   showAllProjects: false,  // entry form: also list projects hidden because they aren't planned this week
+  editing: null,      // entry form: { entry, draft } while it changes an existing entry; draft = the new-entry form to restore
   started: false,
 };
 
@@ -54,6 +55,10 @@ function colorFor(entry) {
   return PALETTE[h % PALETTE.length];
 }
 function trunc(s, n) { s = String(s || ''); return s.length > n ? `${s.slice(0, n - 1)}…` : s; }
+/** An entry's description without its leading JIRA key: what the form's Comment field holds. */
+function entryComment(e) {
+  return e.jira_key ? e.description.replace(new RegExp(`^${e.jira_key}\\s*`, 'i'), '') : e.description;
+}
 function projectKey(e) { return e.project_id != null ? String(e.project_id) : `name:${e.project}`; }
 /** Sums hours per project, largest first. `days` is a list of entry lists (one per day). */
 function projectTotals(days) {
@@ -273,9 +278,10 @@ function switchView(view) {
 function setDate(iso) {
   if (!iso) return;
   const changed = iso !== state.date;
+  if (changed && state.editing) endEdit();
   state.date = iso;
   $('#date').value = iso;
-  $('#form-date').textContent = `for ${longDate(iso, { weekday: 'short', day: 'numeric', month: 'short' })}`;
+  renderFormMode();
   if (changed && connected()) {
     loadCurrentView();
     loadProjects();
@@ -316,6 +322,10 @@ async function loadDay() {
     const data = await api(`/api/day?date=${date}`);
     if (seq !== state.seq.day) return;
     state.day = data;
+    if (state.editing && !data.entries.some(e => e.id === state.editing.entry.id)) {
+      endEdit();
+      toast('The entry you were changing is gone from Moco.', 'warn');
+    }
     renderDay();
     prefillStart();
     schedulePreview();
@@ -373,6 +383,12 @@ function renderFilterBar() {
 
 function timedEntries() {
   return (state.day ? state.day.entries : []).filter(e => e.start && e.end);
+}
+
+/** Timed entries other than the one being changed: what a new or changed entry must not overlap. */
+function otherTimedEntries() {
+  const id = state.editing && state.editing.entry.id;
+  return timedEntries().filter(e => e.id !== id);
 }
 
 /** Booked and planned hours per project for the shown day. */
@@ -433,15 +449,21 @@ function renderDay() {
     const time = e.start
       ? `${e.start}<br><span class="to">${e.end}</span>`
       : '<span class="to">no time</span>';
-    const desc = e.jira_key ? e.description.replace(new RegExp(`^${e.jira_key}\\s*`, 'i'), '') : e.description;
-    parts.push(`<li class="entry" style="--c:${color}">
+    const desc = entryComment(e);
+    const editing = state.editing && state.editing.entry.id === e.id;
+    const cls = `entry${e.locked ? '' : ' can-edit'}${editing ? ' editing' : ''}`;
+    const tip = e.locked ? `Can't be changed: ${e.locked}` : 'Click to change or delete';
+    const action = e.locked
+      ? `<span class="e-lock" title="${esc(tip)}">🔒</span>`
+      : `<button type="button" class="e-edit" data-edit="${e.id}" aria-label="Change this entry" title="${esc(tip)}">✎ Edit</button>`;
+    parts.push(`<li class="${cls}" style="--c:${color}" data-id="${e.id}" title="${esc(tip)}">
       <div class="e-time">${time}</div>
       <div class="e-main">
         <div class="e-title"><span class="e-project">${esc(e.project)}</span>${e.customer ? `<span class="e-customer">${esc(e.customer)}</span>` : ''}
           ${overlap ? '<span class="overlap-flag" title="Overlaps the previous entry">⚠ overlap</span>' : ''}</div>
         <div class="e-desc">${e.jira_key ? `<span class="jira-chip">${esc(e.jira_key)}</span>` : ''}${esc(desc) || '<span class="muted">No description</span>'}</div>
       </div>
-      <div class="e-meta"><span class="e-hours">${fmtHours(e.hours)}</span><span class="e-task${e.billable === false ? ' nonbill' : ''}">${esc(e.task)}</span></div>
+      <div class="e-meta"><span class="e-hours">${fmtHours(e.hours)}</span><span class="e-task${e.billable === false ? ' nonbill' : ''}">${esc(e.task)}</span>${action}</div>
     </li>`);
     if (e.end) prev = e;
   }
@@ -452,8 +474,9 @@ function renderDay() {
 
 function renderTimeline() {
   const tl = $('#timeline');
-  const entries = timedEntries();
+  // While an entry is being changed, the draft block shows it where it will be.
   const draft = state.preview;
+  const entries = draft ? otherTimedEntries() : timedEntries();
   const isToday = state.date === todayISO();
   let lo = 8 * 60, hi = 18 * 60;
   for (const e of entries) { lo = Math.min(lo, toMinutes(e.start)); hi = Math.max(hi, toMinutes(e.end)); }
@@ -471,7 +494,7 @@ function renderTimeline() {
   }
   if (draft) {
     const s = toMinutes(draft.start), en = toMinutes(draft.end);
-    blocks += `<div class="block draft" style="left:${pct(s)}%;width:${Math.max(pct(en) - pct(s), 0.4)}%" title="New entry"></div>`;
+    blocks += `<div class="block draft" style="left:${pct(s)}%;width:${Math.max(pct(en) - pct(s), 0.4)}%" title="${state.editing ? 'Changed entry' : 'New entry'}"></div>`;
   }
   let ticks = '';
   const stepH = span > 12 * 60 ? 3 : 2;
@@ -670,7 +693,7 @@ async function runPreview() {
     });
     if (seq !== state.seq.preview) return;
     state.preview = r;
-    const overlaps = timedEntries().filter(e => toMinutes(e.start) < toMinutes(r.end) && toMinutes(r.start) < toMinutes(e.end));
+    const overlaps = otherTimedEntries().filter(e => toMinutes(e.start) < toMinutes(r.end) && toMinutes(r.start) < toMinutes(e.end));
     box.className = 'preview';
     box.innerHTML = `<span class="p-main">${r.start} → ${r.end} · ${fmtHours(r.hours)} h</span>
       <span class="p-desc">${esc(r.description)}</span>
@@ -692,7 +715,8 @@ function overPlanHint(r) {
   if (!warnOverPlan() || !day || day.date !== state.date || !pid) return '';
   const plan = (day.planned || []).find(p => String(p.project_id) === pid);
   if (!plan) return '';
-  const booked = day.entries.filter(e => String(e.project_id) === pid).reduce((a, e) => a + (e.hours || 0), 0);
+  const editedId = state.editing && state.editing.entry.id;
+  const booked = day.entries.filter(e => String(e.project_id) === pid && e.id !== editedId).reduce((a, e) => a + (e.hours || 0), 0);
   const over = overPlan(plan.hours, booked + r.hours);
   if (!over) return '';
   const when = state.date === todayISO() ? 'today' : `on ${longDate(state.date, { weekday: 'short', day: 'numeric', month: 'short' })}`;
@@ -738,10 +762,8 @@ function celebrateDayPlan() {
 
 /* ---------------- save ---------------- */
 
-async function saveEntry(ev) {
-  if (ev) ev.preventDefault();
-  if (state.saving || !connected()) return;
-  const body = {
+function formBody() {
+  return {
     date: state.date,
     project_id: $('#f-project').value,
     task_id: $('#f-task').value,
@@ -750,10 +772,25 @@ async function saveEntry(ev) {
     start: $('#f-start').value.trim(),
     end: $('#f-end').value.trim(),
   };
-  if (!body.project_id || !body.task_id) { toast('Pick a project and a task.', 'error'); return; }
-  if (!body.start) { $('#f-start').focus(); toast('When did you start?', 'error'); return; }
-  if (!body.end) { $('#f-end').focus(); toast('When did you finish?', 'error'); return; }
-  if (body.jira_key && !(await verifyJira())) { $('#f-jira').focus(); return; }
+}
+
+/** Checks the form before saving; returns false (after telling the user) if something is missing. */
+async function formReady(body) {
+  if (!body.project_id || !body.task_id) { toast('Pick a project and a task.', 'error'); return false; }
+  if (!body.start) { $('#f-start').focus(); toast('When did you start?', 'error'); return false; }
+  if (!body.end) { $('#f-end').focus(); toast('When did you finish?', 'error'); return false; }
+  if (body.jira_key && !(await verifyJira())) { $('#f-jira').focus(); return false; }
+  return true;
+}
+
+function saveLabel() { return state.editing ? 'Save changes' : 'Save entry'; }
+
+async function saveEntry(ev) {
+  if (ev) ev.preventDefault();
+  if (state.saving || !connected()) return;
+  if (state.editing) { await updateEntry(); return; }
+  const body = formBody();
+  if (!(await formReady(body))) return;
 
   // Remember whether the day's plan was already met, to celebrate only the entry that completes it.
   const before = state.day && state.day.date === body.date ? state.day : null;
@@ -785,7 +822,163 @@ async function saveEntry(ev) {
   } finally {
     state.saving = false;
     btn.disabled = false;
-    $('span', btn).textContent = 'Save entry';
+    $('span', btn).textContent = saveLabel();
+  }
+}
+
+/* ---------------- change & delete ---------------- */
+
+function readForm() {
+  return {
+    chosen: $('#f-project').dataset.chosen || '', project: $('#f-project').value, task: $('#f-task').value,
+    jira: $('#f-jira').value, comment: $('#f-comment').value, start: $('#f-start').value, end: $('#f-end').value,
+    startAuto: state.startAuto, showAllProjects: state.showAllProjects,
+  };
+}
+
+/** Fills the form; the project list is re-rendered so a hidden project can be shown. */
+function writeForm(f) {
+  state.showAllProjects = f.showAllProjects;
+  $('#f-project').dataset.chosen = f.project;
+  if (state.projects) renderProjects();
+  if ($$('#f-task option').some(o => o.value === String(f.task))) $('#f-task').value = String(f.task);
+  $('#f-project').dataset.chosen = f.chosen;
+  $('#f-jira').value = f.jira;
+  $('#f-jira').classList.remove('invalid');
+  state.jiraVerified = null;
+  setJiraStatus('', '');
+  toggleJiraMenu(false);
+  $('#f-comment').value = f.comment;
+  $('#f-start').value = f.start;
+  $('#f-end').value = f.end;
+  state.startAuto = f.startAuto;
+}
+
+function renderFormMode() {
+  const ed = state.editing;
+  $('#entry-form').classList.toggle('editing', !!ed);
+  $('#form-title').textContent = ed ? 'Change entry' : 'New entry';
+  const day = longDate(state.date, { weekday: 'short', day: 'numeric', month: 'short' });
+  $('#form-date').textContent = ed && ed.entry.start ? `${ed.entry.start}–${ed.entry.end} · ${day}` : `for ${day}`;
+  $('#edit-actions').hidden = !ed;
+  $('span', $('#save-btn')).textContent = saveLabel();
+  disarmDelete();
+}
+
+function startEdit(id) {
+  const e = state.day && state.day.entries.find(x => String(x.id) === String(id));
+  if (!e || state.saving) return;
+  if (e.locked) { toast(`This entry can't be changed: ${e.locked}`, 'warn'); return; }
+  if (!state.projects) { toast('Projects are still loading. Try again in a moment.', 'warn'); return; }
+  const project = state.projects.projects.find(p => p.id === e.project_id);
+  if (!project) {
+    toast(`${e.project} is no longer open for booking in Moco, so this entry can't be changed here. Change it in Moco.`, 'error', 7000);
+    return;
+  }
+  const draft = state.editing ? state.editing.draft : readForm();
+  state.editing = { entry: e, draft };
+  writeForm({
+    chosen: String(project.id), project: String(project.id), task: String(e.task_id ?? ''),
+    jira: e.jira_key || '', comment: entryComment(e),
+    start: e.start || '', end: e.end || (e.hours ? String(e.hours) : ''),
+    startAuto: false, showAllProjects: state.showAllProjects || !!project.hidden,
+  });
+  if (e.task_id != null && $('#f-task').value !== String(e.task_id)) {
+    toast(`The task "${e.task}" isn't available for booking anymore. Pick another task.`, 'warn', 7000);
+  }
+  if (e.jira_key) verifyJira();
+  renderFormMode();
+  renderDay();
+  schedulePreview();
+  $('#f-comment').focus();
+}
+
+/** Leaves edit mode and brings back what was in the new-entry form before. */
+function endEdit() {
+  const ed = state.editing;
+  if (!ed) return;
+  state.editing = null;
+  writeForm(ed.draft);
+  if (state.startAuto) prefillStart();
+  if ($('#f-jira').value.trim()) verifyJira();
+  state.preview = null;
+  renderFormMode();
+  if (state.day && state.day.date === state.date) renderDay();
+  schedulePreview();
+}
+
+function disarmDelete() {
+  const btn = $('#delete-btn');
+  clearTimeout(disarmDelete.timer);
+  btn.classList.remove('confirm');
+  btn.textContent = 'Delete entry';
+}
+
+/** Results of a change or delete: a toast with what was done, and any JIRA warning. */
+function reportChange(done, r) {
+  if (r.warning) toast(`${done} in Moco, but: ${r.warning}`, 'warn', 9000);
+  else toast([`${done} in Moco`, ...(r.notes || [])].join(' · '));
+}
+
+async function afterChange(dayISO, before) {
+  endEdit();
+  state.jiraRecent = null;
+  await loadDay();
+  if (before && !dayPlanMet(before) && state.day && state.day.date === dayISO && dayPlanMet(state.day)) celebrateDayPlan();
+  loadProjects();
+  refreshReminder(true);
+}
+
+async function updateEntry() {
+  const ed = state.editing;
+  const body = { ...formBody(), id: ed.entry.id };
+  if (!(await formReady(body))) return;
+  const before = state.day && state.day.date === body.date ? state.day : null;
+  state.saving = true;
+  const btn = $('#save-btn');
+  btn.disabled = true;
+  $('span', btn).textContent = 'Saving…';
+  try {
+    const r = await api('/api/entries/update', { method: 'POST', body });
+    reportChange(`Updated ${r.start}–${r.end}`, r);
+    if (state.filter && state.filter.key !== String(body.project_id)) state.filter = null;
+    await afterChange(body.date, before);
+  } catch (e) {
+    toast(e.message, 'error', 7000);
+  } finally {
+    state.saving = false;
+    btn.disabled = false;
+    $('span', btn).textContent = saveLabel();
+  }
+}
+
+async function deleteEntry() {
+  const ed = state.editing;
+  if (!ed || state.saving || !connected()) return;
+  const btn = $('#delete-btn');
+  if (!btn.classList.contains('confirm')) {
+    // Deleting can't be undone: ask for a second click.
+    btn.classList.add('confirm');
+    btn.textContent = ed.entry.jira_key ? `Delete, with ${ed.entry.jira_key} worklog?` : 'Click again to delete';
+    clearTimeout(disarmDelete.timer);
+    disarmDelete.timer = setTimeout(disarmDelete, 4000);
+    return;
+  }
+  disarmDelete();
+  state.saving = true;
+  btn.disabled = true;
+  $('#save-btn').disabled = true;
+  try {
+    const r = await api('/api/entries/delete', { method: 'POST', body: { id: ed.entry.id } });
+    const e = ed.entry;
+    reportChange(`Deleted ${e.start ? `${e.start}–${e.end}` : 'the entry'}`, r);
+    await afterChange(state.date, null);
+  } catch (e) {
+    toast(e.message, 'error', 7000);
+  } finally {
+    state.saving = false;
+    btn.disabled = false;
+    $('#save-btn').disabled = false;
   }
 }
 
@@ -1045,7 +1238,10 @@ function bind() {
   jira.addEventListener('blur', () => { jira.value = jira.value.trim().toUpperCase(); if (jira.value) verifyJira(); });
   jira.addEventListener('keydown', e => {
     if (e.key === '?' ) { e.preventDefault(); toggleJiraMenu(true); }
-    if (e.key === 'Escape') toggleJiraMenu(false);
+    if (e.key === 'Escape' && !$('#jira-menu').classList.contains('hidden')) {
+      toggleJiraMenu(false);
+      e.stopPropagation();  // only close the menu, don't also cancel editing
+    }
   });
   $('#jira-recent-btn').addEventListener('click', () => toggleJiraMenu());
   $('#jira-menu').addEventListener('click', e => {
@@ -1067,8 +1263,16 @@ function bind() {
     }
   });
   $('#entries').addEventListener('click', e => {
+    const row = e.target.closest('li.entry.can-edit');
+    if (row) {
+      const ed = state.editing;
+      if (ed && String(ed.entry.id) === row.dataset.id) endEdit();  // a second click stops editing
+      else startEdit(row.dataset.id);
+      return;
+    }
     const b = e.target.closest('[data-fill]');
     if (!b) return;
+    if (state.editing) endEdit();
     const [s, en] = b.dataset.fill.split('-');
     $('#f-start').value = s;
     $('#f-end').value = en;
@@ -1091,6 +1295,8 @@ function bind() {
   });
 
   $('#entry-form').addEventListener('submit', saveEntry);
+  $('#cancel-edit').addEventListener('click', endEdit);
+  $('#delete-btn').addEventListener('click', deleteEntry);
   $('#settings-form').addEventListener('submit', saveSettings);
   $('#add-jira').addEventListener('click', () => addJiraInstance());
   $('#r-enabled').addEventListener('change', e => updateReminder({ enabled: e.target.checked }));
@@ -1102,6 +1308,7 @@ function bind() {
 
   document.addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && state.view === 'day') { e.preventDefault(); saveEntry(); return; }
+    if (e.key === 'Escape' && state.view === 'day' && state.editing && !state.saving) { e.preventDefault(); endEdit(); return; }
     if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
     if (state.view === 'settings') return;
     if (e.key === 'Escape' && !$('#jira-menu').classList.contains('hidden')) { toggleJiraMenu(false); return; }

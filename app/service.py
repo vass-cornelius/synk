@@ -127,10 +127,29 @@ def format_activity(activity: Dict[str, Any]) -> Dict[str, Any]:
         "project_id": project.get("id"),
         "customer": customer.get("name"),
         "task": (task.get("name") or "N/A").split("|")[0].strip(),
+        "task_id": task.get("id"),
         "description": clean,
         "jira_key": jira_match.group(1).upper() if jira_match else None,
         "billable": activity.get("billable", True),
+        "locked": locked_reason(activity),
     }
+
+
+def locked_reason(activity: Dict[str, Any]) -> Optional[str]:
+    """Why Synk won't change or delete this Moco entry, or None if it can."""
+    if activity.get("billed") or activity.get("invoice_id"):
+        return "Already billed in Moco."
+    if activity.get("locked"):
+        return "Locked in Moco."
+    if activity.get("timer_started_at"):
+        return "Its timer is still running in Moco."
+    return None
+
+
+def previous_entry(activity: Dict[str, Any]) -> Dict[str, Any]:
+    """What TimeTracker.update_entry/delete_entry need to know about the entry before the change."""
+    formatted = format_activity(activity)
+    return {"jira_id": formatted["jira_key"], "start_time": formatted["start"], "end_time": formatted["end"]}
 
 
 def _activity_sort_key(activity: Dict[str, Any]):
@@ -508,9 +527,8 @@ class SynkService:
             "description": build_description(jira_id, (comment or "").strip(), start_str, end_str),
         }
 
-    def save_entry(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        tracker = self._require()
-        day = parse_day(payload.get("date"))
+    def _entry_data(self, tracker: TimeTracker, payload: Dict[str, Any], day: date) -> Dict[str, Any]:
+        """Validates the form fields and builds the entry dict that TimeTracker.save_entry expects."""
         project = self._project(payload.get("project_id"), day)
         tasks, _ = tracker.get_task_choices(project)
         task = next((t for t in tasks if str(t["id"]) == str(payload.get("task_id"))), None)
@@ -530,7 +548,7 @@ class SynkService:
                 raise ApiError(f"JIRA ticket '{jira_key.upper()}' not found.", 404)
             jira_issue, jira_id, jira_client, _summary = verified
 
-        entry = {
+        return {
             "selected_project": project,
             "selected_task": task,
             "jira_issue": jira_issue,
@@ -541,6 +559,13 @@ class SynkService:
             "end_time": timing["end"],
             "duration_hours": timing["hours"],
         }
+
+    def save_entry(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        tracker = self._require()
+        day = parse_day(payload.get("date"))
+        entry = self._entry_data(tracker, payload, day)
+        jira_id = entry["jira_id"]
+        timing = {"start": entry["start_time"], "end": entry["end_time"]}
 
         warning = None
         try:
@@ -556,6 +581,51 @@ class SynkService:
 
         return {"saved": True, "jira_logged": bool(jira_id) and warning is None,
                 "warning": warning, "start": timing["start"], "end": timing["end"]}
+
+    def _own_activity(self, tracker: TimeTracker, activity_id: Any) -> Dict[str, Any]:
+        """The Moco entry to change or delete, after checking that it is yours and not locked."""
+        try:
+            aid = int(activity_id)
+        except (TypeError, ValueError):
+            raise ApiError("Pick an entry to change.")
+        try:
+            activity = tracker.get_activity(aid)
+        except SynkError:
+            raise ApiError("That entry no longer exists in Moco. Reload the day.", 404)
+        if (activity.get("user") or {}).get("id") not in (None, tracker.moco_user_id):
+            raise ApiError("You can only change your own entries.", 403)
+        reason = locked_reason(activity)
+        if reason:
+            raise ApiError(f"This entry can't be changed: {reason}", 409)
+        return activity
+
+    def update_entry(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Changes an entry (project, task, JIRA ticket, comment, times) on its own day."""
+        tracker = self._require()
+        activity = self._own_activity(tracker, payload.get("id"))
+        day = parse_day(activity.get("date"))
+        entry = self._entry_data(tracker, payload, day)
+        try:
+            result = tracker.update_entry(day, activity["id"], entry, previous_entry(activity))
+        except SynkError as e:
+            raise ApiError(str(e), 502)
+        finally:
+            self._projects_cache.pop(day.isoformat(), None)
+        return {"saved": True, "start": entry["start_time"], "end": entry["end_time"],
+                "notes": result["notes"], "warning": " ".join(result["warnings"]) or None}
+
+    def delete_entry(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Deletes an entry and the JIRA worklog Synk added for it."""
+        tracker = self._require()
+        activity = self._own_activity(tracker, payload.get("id"))
+        day = parse_day(activity.get("date"))
+        try:
+            result = tracker.delete_entry(day, activity["id"], previous_entry(activity))
+        except SynkError as e:
+            raise ApiError(str(e), 502)
+        finally:
+            self._projects_cache.pop(day.isoformat(), None)
+        return {"deleted": True, "notes": result["notes"], "warning": " ".join(result["warnings"]) or None}
 
     # -- JIRA ------------------------------------------------------------------
 

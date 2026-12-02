@@ -298,3 +298,152 @@ def test_planning_flags_default_to_on(monkeypatch):
     monkeypatch.setenv("SYNK_TEST_FLAG", "false")
     assert track_time.env_flag("SYNK_TEST_FLAG", default=True) is False
     assert track_time.parse_flag("", default=True) is True and track_time.parse_flag("off", default=True) is False
+
+
+# --- Changing and deleting entries ---
+
+from datetime import datetime, timezone  # noqa: E402
+
+import requests  # noqa: E402
+
+WORK_DATE = date(2026, 11, 30)
+
+
+def _started(hour, minute=0, utc=False):
+    """A worklog 'started' value as JIRA returns it, for local hour:minute on WORK_DATE."""
+    local = datetime(2026, 11, 30, hour, minute).astimezone()
+    return (local.astimezone(timezone.utc) if utc else local).strftime("%Y-%m-%dT%H:%M:%S.000%z")
+
+
+def _worklog(started, author="me-id", comment=""):
+    w = MagicMock()
+    w.raw = {"author": {"accountId": author}, "started": started, "comment": comment}
+    return w
+
+
+@pytest.fixture
+def jira_tracker(mock_config):
+    client = MagicMock()
+    client.myself.return_value = {"accountId": "me-id"}
+    client.worklogs.return_value = []
+    mock_config["jira_instances"] = {"work": {"client": client, "keys": ["PROJ", "OPS"]}}
+    return TimeTracker(mock_config), client
+
+
+def _entry(jira_id=None, jira_client=None, start="09:00", end="10:30", hours=1.5, comment="Fix login"):
+    return {"selected_project": {"id": 1}, "selected_task": {"id": 100}, "jira_id": jira_id,
+            "jira_issue": "issue" if jira_id else None, "jira_client": jira_client,
+            "comment": comment, "start_time": start, "end_time": end, "duration_hours": hours}
+
+
+def test_find_jira_worklog_matches_own_worklog_at_start_time(jira_tracker):
+    tracker, client = jira_tracker
+    mine = _worklog(_started(9, utc=True), comment="Fix (0900-1000)")  # JIRA may answer in another time zone
+    client.worklogs.return_value = [
+        _worklog(_started(9), author="colleague"),
+        _worklog(_started(10)),
+        mine,
+    ]
+    assert tracker.find_jira_worklog("PROJ-1", WORK_DATE, "09:00", "10:00") is mine
+
+
+def test_find_jira_worklog_uses_time_part_when_ambiguous(jira_tracker):
+    tracker, client = jira_tracker
+    right = _worklog(_started(9), comment="B (0900-0930)")
+    client.worklogs.return_value = [_worklog(_started(9), comment="A (0900-1000)"), right]
+    assert tracker.find_jira_worklog("PROJ-1", WORK_DATE, "09:00", "09:30") is right
+    assert tracker.find_jira_worklog("PROJ-1", WORK_DATE, "09:00", "11:00") is None
+
+
+def test_update_entry_same_ticket_updates_worklog(jira_tracker):
+    tracker, client = jira_tracker
+    worklog = _worklog(_started(9), comment="Fix (0900-1000)")
+    client.worklogs.return_value = [worklog]
+    result = tracker.update_entry(WORK_DATE, 55, _entry("PROJ-1", client),
+                                  {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+
+    url = tracker.moco_session.put.call_args[0][0]
+    assert url.endswith("/activities/55")
+    assert tracker.moco_session.put.call_args[1]["json"] == {
+        "date": "2026-11-30", "project_id": 1, "task_id": 100, "hours": 1.5,
+        "description": "PROJ-1 Fix login (0900-1030)"}
+    fields = worklog.update.call_args[1]["fields"]
+    assert fields["timeSpentSeconds"] == 5400 and fields["comment"] == "Fix login (0900-1030)"
+    assert fields["started"] == _started(9)
+    client.add_worklog.assert_not_called()
+    assert result == {"notes": ["JIRA worklog on PROJ-1 updated"], "warnings": []}
+
+
+def test_update_entry_moves_worklog_to_new_ticket(jira_tracker):
+    tracker, client = jira_tracker
+    old = _worklog(_started(9), comment="(0900-1000)")
+    client.worklogs.return_value = [old]
+    result = tracker.update_entry(WORK_DATE, 55, _entry("OPS-2", client),
+                                  {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+    old.delete.assert_called_once()
+    client.add_worklog.assert_called_once()
+    assert client.add_worklog.call_args[1]["timeSpentSeconds"] == 5400
+    assert result["warnings"] == []
+
+
+def test_update_entry_removing_ticket_deletes_worklog(jira_tracker):
+    tracker, client = jira_tracker
+    old = _worklog(_started(9))
+    client.worklogs.return_value = [old]
+    tracker.update_entry(WORK_DATE, 55, _entry(), {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+    old.delete.assert_called_once()
+    client.add_worklog.assert_not_called()
+
+
+def test_update_entry_never_adds_a_second_worklog_when_the_old_one_is_missing(jira_tracker):
+    tracker, client = jira_tracker
+    result = tracker.update_entry(WORK_DATE, 55, _entry("PROJ-1", client),
+                                  {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+    tracker.moco_session.put.assert_called_once()
+    client.add_worklog.assert_not_called()
+    assert "Could not find your worklog on PROJ-1" in result["warnings"][0]
+
+
+def test_update_entry_adds_worklog_when_ticket_is_new(jira_tracker):
+    tracker, client = jira_tracker
+    result = tracker.update_entry(WORK_DATE, 55, _entry("PROJ-1", client), {"jira_id": None, "start_time": "09:00"})
+    client.worklogs.assert_not_called()
+    client.add_worklog.assert_called_once()
+    assert result == {"notes": ["JIRA worklog added on PROJ-1"], "warnings": []}
+
+
+def test_update_entry_moco_failure_leaves_jira_alone(jira_tracker):
+    tracker, client = jira_tracker
+    error = requests.exceptions.HTTPError("422")
+    error.response = MagicMock(text='{"message":"locked"}')
+    tracker.moco_session.put.return_value.raise_for_status.side_effect = error
+    with pytest.raises(SynkError, match="locked"):
+        tracker.update_entry(WORK_DATE, 55, _entry("PROJ-1", client),
+                             {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+    client.worklogs.assert_not_called()
+
+
+def test_delete_entry_removes_moco_entry_and_worklog(jira_tracker):
+    tracker, client = jira_tracker
+    worklog = _worklog(_started(9))
+    client.worklogs.return_value = [worklog]
+    result = tracker.delete_entry(WORK_DATE, 55, {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+    assert tracker.moco_session.delete.call_args[0][0].endswith("/activities/55")
+    worklog.delete.assert_called_once()
+    assert result == {"notes": ["JIRA worklog on PROJ-1 removed"], "warnings": []}
+
+
+def test_update_entry_moves_worklog_between_jira_instances(jira_tracker):
+    """A wrong ticket in one JIRA instance, corrected to a ticket in another instance."""
+    tracker, old_client = jira_tracker
+    new_client = MagicMock()
+    tracker.config["jira_instances"]["other"] = {"client": new_client, "keys": ["SUP"]}
+    old = _worklog(_started(9), comment="(0900-1000)")
+    old_client.worklogs.return_value = [old]
+    result = tracker.update_entry(WORK_DATE, 55, _entry("SUP-7", new_client),
+                                  {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+    old_client.worklogs.assert_called_once_with("PROJ-1")
+    old.delete.assert_called_once()
+    old_client.add_worklog.assert_not_called()
+    new_client.add_worklog.assert_called_once()
+    assert result["notes"] == ["JIRA worklog on PROJ-1 removed", "JIRA worklog added on SUP-7"]
