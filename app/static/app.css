@@ -261,6 +261,15 @@ main { padding: 20px 24px 40px; }
   content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 3px; background: var(--c);
 }
 .entry:hover { background: var(--surface-2); }
+.entry.can-edit { cursor: pointer; }
+.entry.editing { background: var(--accent-weak); box-shadow: inset 0 0 0 1.5px var(--accent); }
+.e-edit {
+  border: 0; background: transparent; color: var(--muted); padding: 2px 4px; border-radius: 5px;
+  font-size: 12px; line-height: 1; opacity: 0;
+}
+.entry:hover .e-edit, .e-edit:focus-visible, .entry.editing .e-edit { opacity: 1; }
+.e-edit:hover { color: var(--accent); }
+.e-lock { color: var(--muted); font-size: 11.5px; }
 .e-time { font: 13px/1.35 var(--mono); font-variant-numeric: tabular-nums; color: var(--text); }
 .e-time .to { color: var(--muted); }
 .e-title { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
@@ -373,6 +382,10 @@ input.invalid { border-color: var(--danger); }
 .btn.danger { color: var(--danger); }
 .btn.block { width: 100%; padding: 11px 14px; font-size: 14.5px; }
 .rules { margin: 10px 0 0; text-align: center; }
+.edit-actions { display: flex; gap: 8px; margin-top: 8px; }
+.edit-actions .btn { flex: 1; }
+.btn.danger.confirm { background: var(--danger); color: #fff; border-color: transparent; }
+.form-panel.editing { border-color: var(--accent); box-shadow: var(--shadow), 0 0 0 1px var(--accent); }
 
 .menu {
   position: absolute; z-index: 30; top: 66px; left: 0; right: 0;

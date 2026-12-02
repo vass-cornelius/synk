@@ -92,7 +92,7 @@
 
         <form class="panel form-panel" id="entry-form" autocomplete="off" novalidate>
           <div class="form-head">
-            <h2>New entry</h2>
+            <h2 id="form-title">New entry</h2>
             <span class="muted small" id="form-date"></span>
           </div>
 
@@ -140,6 +140,10 @@
           <button type="submit" class="btn primary block" id="save-btn">
             <span>Save entry</span><kbd>⌘↵</kbd>
           </button>
+          <div class="edit-actions" id="edit-actions" hidden>
+            <button type="button" class="btn ghost" id="cancel-edit" title="Stop editing (Esc)">Cancel</button>
+            <button type="button" class="btn ghost danger" id="delete-btn">Delete entry</button>
+          </div>
           <p class="muted small rules" id="rules-hint"></p>
         </form>
       </div>

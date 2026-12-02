@@ -256,6 +256,75 @@ def test_save_entry_unknown_jira(service):
                             "start": "0900", "end": "1000"})
 
 
+WRONG_TICKET = {"id": 55, "date": "2026-11-30", "hours": 1.0, "description": "PROJ-1 Fix login (0900-1000)",
+                "project": {"id": 1, "name": "Website"}, "task": {"id": 100, "name": "CH: Main"}, "user": {"id": 7}}
+
+
+def _edit_service(service, activity):
+    service._project_by_id[1] = PROJECT
+    service.tracker.get_activity = MagicMock(return_value=dict(activity))
+    service.tracker.update_entry = MagicMock(return_value={"notes": [], "warnings": []})
+    return service
+
+
+def test_update_entry_changes_wrong_jira_ticket(service):
+    _edit_service(service, WRONG_TICKET)
+    service.tracker.verify_jira_ticket = MagicMock(return_value=("issue", "PROJ-2", "client", "Summary"))
+    result = service.update_entry({"id": 55, "project_id": 1, "task_id": 100, "jira_key": "proj-2",
+                                   "comment": "Fix login", "start": "09:00", "end": "10:00"})
+    day, activity_id, entry, previous = service.tracker.update_entry.call_args[0]
+    assert (day, activity_id) == (date(2026, 11, 30), 55)
+    assert entry["jira_id"] == "PROJ-2" and entry["jira_issue"] == "issue"
+    assert previous == {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"}
+    assert result["saved"] and result["warning"] is None
+
+
+def test_update_entry_removes_wrong_jira_ticket(service):
+    _edit_service(service, WRONG_TICKET)
+    service.update_entry({"id": 55, "project_id": 1, "task_id": 100, "jira_key": "",
+                          "comment": "Fix login", "start": "09:00", "end": "10:00"})
+    _day, _id, entry, previous = service.tracker.update_entry.call_args[0]
+    assert entry["jira_id"] is None and entry["jira_issue"] is None
+    assert previous["jira_id"] == "PROJ-1"
+
+
+def test_update_entry_uses_the_entry_date_not_the_payload(service):
+    _edit_service(service, WRONG_TICKET)
+    service.update_entry({"id": 55, "date": "2026-12-01", "project_id": 1, "task_id": 100,
+                          "start": "09:00", "end": "10:00"})
+    assert service.tracker.update_entry.call_args[0][0] == date(2026, 11, 30)
+
+
+@pytest.mark.parametrize("changes,status", [
+    ({"billed": True}, 409), ({"locked": True}, 409), ({"timer_started_at": "2026-11-30T09:00:00Z"}, 409),
+    ({"user": {"id": 99}}, 403),
+])
+def test_update_and_delete_refuse_locked_or_foreign_entries(service, changes, status):
+    _edit_service(service, {**WRONG_TICKET, **changes})
+    service.tracker.delete_entry = MagicMock()
+    for call in (service.update_entry, service.delete_entry):
+        with pytest.raises(svc.ApiError) as err:
+            call({"id": 55, "project_id": 1, "task_id": 100, "start": "09:00", "end": "10:00"})
+        assert err.value.status == status
+    service.tracker.update_entry.assert_not_called()
+    service.tracker.delete_entry.assert_not_called()
+
+
+def test_delete_entry_passes_previous_jira_ticket(service):
+    _edit_service(service, WRONG_TICKET)
+    service.tracker.delete_entry = MagicMock(return_value={"notes": ["JIRA worklog on PROJ-1 removed"], "warnings": []})
+    result = service.delete_entry({"id": 55})
+    assert service.tracker.delete_entry.call_args[0] == (date(2026, 11, 30), 55,
+        {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+    assert result == {"deleted": True, "notes": ["JIRA worklog on PROJ-1 removed"], "warning": None}
+
+
+def test_format_activity_marks_locked_entries():
+    assert svc.format_activity(WRONG_TICKET)["locked"] is None
+    assert svc.format_activity({**WRONG_TICKET, "billed": True})["locked"] == "Already billed in Moco."
+    assert svc.format_activity(WRONG_TICKET)["task_id"] == 100
+
+
 def test_not_connected_errors(tmp_path):
     s = svc.SynkService(env_path=tmp_path / ".env", state_dir=tmp_path)
     s.connect()
@@ -409,3 +478,15 @@ def test_server_focus_calls_callback(server):
     server.on_focus = lambda: called.append(True)
     assert _call(server, "/api/focus", body={})[0] == 200
     assert called == [True]
+
+
+def test_server_routes_update_and_delete(server):
+    _edit_service(server.service, WRONG_TICKET)
+    server.service.tracker.delete_entry = MagicMock(return_value={"notes": [], "warnings": ["oops"]})
+    status, body = _call(server, "/api/entries/update", body={"id": 55, "project_id": 1, "task_id": 100,
+                                                               "start": "0900", "end": "1000"})
+    assert status == 200 and json.loads(body)["saved"] is True
+    status, body = _call(server, "/api/entries/delete", body={"id": 55})
+    assert status == 200 and json.loads(body)["warning"] == "oops"
+    server.service.tracker.get_activity.return_value = {**WRONG_TICKET, "billed": True}
+    assert _call(server, "/api/entries/delete", body={"id": 55})[0] == 409
