@@ -268,7 +268,11 @@ function connected() { return state.status && state.status.connected; }
 
 function switchView(view) {
   state.view = view;
-  for (const b of $$('.seg')) b.classList.toggle('active', b.dataset.view === view);
+  for (const b of $$('.seg')) {
+    const on = b.dataset.view === view;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  }
   for (const v of ['day', 'week', 'settings']) $(`#view-${v}`).classList.toggle('hidden', v !== view);
   $('#datenav').style.visibility = view === 'settings' ? 'hidden' : '';
   if (view === 'settings') loadSettings();
@@ -618,6 +622,7 @@ async function toggleJiraMenu(force) {
   const menu = $('#jira-menu');
   const open = force !== undefined ? force : menu.classList.contains('hidden');
   menu.classList.toggle('hidden', !open);
+  $('#jira-recent-btn').setAttribute('aria-expanded', String(open));
   if (!open) return;
   if (!state.jiraRecent) {
     menu.innerHTML = '<div class="m-empty">Loading your recent tickets…</div>';
