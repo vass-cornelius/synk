@@ -139,7 +139,10 @@ To change or delete what you booked, you need to know it again later. Two ways:
   and reads it back (`split_description()`), then finds its worklog by start time. Use this only for a value
   that belongs in the description.
 - **Keep a record.** For values that don't (a Vertec phase, an SAP favourite), Synk will keep a local record
-  of each entry's links. It isn't built yet: it comes with the first connector that needs it.
+  of each entry's links. It isn't built yet: it comes with the first connector that needs it. Then your
+  connector sets `result.ref` to the ID the system gave the booking, and gets it back in `previous_values`
+  under `_ref` (keys starting with `_` are Synk's, so don't start a field id with one). The design is in
+  [`design/connectors.md`](design/connectors.md#5-lokales-verknüpfungs-protokoll-geplant).
 
 `label(values)` and `undo_note(values)` describe a link in the app, e.g. "PROJ-1" on the entry and
 "Delete, with PROJ-1 worklog?".

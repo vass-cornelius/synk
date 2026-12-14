@@ -108,27 +108,104 @@ Noch offen: Pro Projekt die zuletzt gewählte Phase bzw. den Favoriten vorschlag
 
 ### 5. Lokales Verknüpfungs-Protokoll (geplant)
 
-Kommt mit dem ersten Connector, der es braucht (Vertec). Eine SQLite-Datei im State-Ordner:
-
-| Spalte | Inhalt |
-| --- | --- |
-| `moco_activity_id` | MOCO-Eintrag |
-| `connector` | z.B. `vertec` |
-| `external_ref` | ID im Zielsystem |
-| `fields` | gewählte Zusatzfelder (JSON) |
-| `status` | `synced`, `pending`, `failed` |
-| `error` | letzte Fehlermeldung |
-| `updated_at` | Zeitpunkt |
-
-Darauf bauen auf:
+Kommt mit dem ersten Connector, der es braucht (Vertec). Es hält pro MOCO-Eintrag und Connector fest, was im
+Zielsystem steht, und ob die letzte Übertragung geklappt hat. Darauf bauen auf:
 
 - Ändern und Löschen übertragen sich auch dort korrekt, wo die Werte nicht in der MOCO-Beschreibung stehen.
 - Die Timeline kann pro Eintrag ein Kennzeichen zeigen („✓ Vertec“, „⚠ SBB fehlgeschlagen“).
 - Fehlgeschlagene Buchungen lassen sich mit „Erneut senden“ wiederholen.
 
-Heute liest der Kern die Verknüpfungen nur aus der MOCO-Beschreibung (`describe_activity`, `previous_entry` in
-`logic.py`). Das Protokoll ergänzt diese Quelle, ohne die Schnittstelle der Connectors zu ändern: Sie bekommen
-die vorherigen Werte weiterhin als `previous_values`.
+#### Datei und Zugriff
+
+- Eine SQLite-Datei `app/.state/links.sqlite`, neben `settings.json` (der Ordner ist in Git ignoriert).
+- Ein neues Modul `ledger.py` im Wurzelordner kennt den Pfad und kapselt alle Zugriffe (`Ledger`-Klasse).
+  Terminal-Tool und App erzeugen es in `setup_clients` bzw. im Service und geben es dem Kern als
+  `config["ledger"]`, wie heute die Connectors. Fehlt es (z.B. in Tests), arbeitet der Kern wie heute.
+- Terminal-Tool und App können gleichzeitig laufen. Jede Änderung ist eine kurze Transaktion; die Verbindung
+  wartet bei Sperren (`timeout=5`). Mehr Abstimmung braucht es nicht.
+- Das Schema trägt eine Versionsnummer (`PRAGMA user_version`). `Ledger` legt die Tabelle beim ersten Öffnen an
+  und spielt spätere Änderungen anhand der Nummer ein.
+
+#### Schema
+
+Eine Tabelle `links`, eine Zeile pro MOCO-Eintrag und Connector. Primärschlüssel: (`moco_activity_id`,
+`connector`).
+
+| Spalte | Inhalt |
+| --- | --- |
+| `moco_activity_id` | ID des MOCO-Eintrags |
+| `connector` | Connector-ID, z.B. `vertec` |
+| `work_date` | Tag des Eintrags (`2026-12-14`), zum Laden pro Tag |
+| `ref` | ID im Zielsystem, wenn der Connector eine liefert |
+| `synced_values` | Werte, die zuletzt erfolgreich übertragen wurden (JSON), also was im Zielsystem steht |
+| `synced_booking` | die `Booking` dazu (JSON: Datum, Start, Ende, Stunden, Kommentar) |
+| `status` | `synced`, `pending` oder `failed` |
+| `pending_action` | `create`, `update` oder `delete`, solange nicht `synced` |
+| `pending_values`, `pending_booking` | Zielzustand der offenen Aktion (JSON) |
+| `error` | letzte Warnung oder Fehlermeldung |
+| `updated_at` | Zeitpunkt der letzten Änderung |
+
+Die `Booking` wird mitgespeichert, weil ein Connector den alten Stand braucht, um seine Buchung
+wiederzufinden (Jira sucht den Worklog über die Startzeit). So kommen Wiederholen und Löschen ohne MOCO aus.
+
+#### Ablauf im Kern
+
+Die Änderungen liegen in `TimeTracker._sync`, `save_entry`, `update_entry` und `delete_entry` (`logic.py`):
+
+1. **MOCO-ID lesen.** `save_entry` übernimmt die ID aus der Antwort von `moco_post`
+   (`response.json()["id"]`). Heute wird die Antwort verworfen.
+2. **Vor dem Aufruf** des Connectors wird die Zeile mit `status = pending` und dem Zielzustand geschrieben.
+   Bricht Synk mitten im Aufruf ab, bleibt sie `pending` und wird wie `failed` angezeigt.
+3. **Nach dem Aufruf:**
+   - Keine Warnung und keine Ausnahme: `status = synced`, `synced_*` = Zielzustand, `ref` aus dem Ergebnis.
+     Nach einem erfolgreichen `delete` (oder einem `update`, das die Verknüpfung entfernt) wird die Zeile
+     gelöscht.
+   - Sonst: `status = failed`, `error` = Warnungen bzw. Fehlermeldung. `synced_*` bleibt, wie es war.
+4. **Vorherige Werte:** Gibt es eine Zeile, bekommt der Connector bei `update` und `delete` ihre
+   `synced_values` und `synced_booking` als `previous_values` und `previous`. Nur ohne Zeile (Einträge aus der
+   Zeit vor dem Protokoll, von einem anderen Mac oder direkt in MOCO angelegt) gilt wie heute die
+   MOCO-Beschreibung (`previous_entry`). Das Protokoll gewinnt, weil es festhält, was im Zielsystem
+   tatsächlich steht; die Beschreibung kann in MOCO von Hand geändert worden sein.
+
+Das gilt für alle Connectors, auch Jira: Jira liest seinen Key weiter aus der Beschreibung, bekommt aber
+ebenfalls Kennzeichen und „Erneut senden“.
+
+#### Erneut senden
+
+Wiederholt die offene Aktion einer Zeile mit `failed` oder `pending`:
+
+- `create`: `create(pending_booking, pending_values)`
+- `update`: `update(pending_booking, pending_values, synced_booking, synced_values)`
+- `delete`: `delete(synced_booking, synced_values)`
+
+Danach gilt Schritt 3. Der MOCO-Eintrag wird dabei nicht angefasst. Weil Connectors nie doppelt buchen
+dürfen, kann eine Wiederholung erneut scheitern (Jira legt einen nicht gefundenen Worklog nicht neu an).
+Dafür gibt es neben „Erneut senden“ ein „Als erledigt markieren“: Es setzt `status = synced` und übernimmt den
+Zielzustand, ohne den Connector aufzurufen.
+
+Endpunkte (geplant): `/api/links/retry` und `/api/links/resolve` mit `activity_id` und `connector`. Die
+Tagesansicht bekommt pro Eintrag die Zeilen des Tages (`work_date`) mitgeliefert.
+
+#### Änderungen an der Connector-Schnittstelle
+
+Die Schnittstelle bleibt bis auf zwei Punkte gleich:
+
+- `SyncResult` bekommt ein Feld `ref: Optional[str]`. `create` und `update` setzen es, wenn das Zielsystem
+  eine ID vergibt (Vertec, SBB). Jira braucht es nicht.
+- `previous_values` enthält diese ID unter dem Schlüssel `_ref`. Schlüssel mit `_` am Anfang sind für Synk
+  reserviert; `Field.id` darf nicht so beginnen.
+
+#### Verwaiste Zeilen
+
+Wird ein Eintrag ausserhalb von Synk in MOCO gelöscht, bleibt seine Zeile stehen. Beim Laden eines Tages
+bekommen Zeilen ohne passenden MOCO-Eintrag `status = failed`, `pending_action = delete` und den Fehler
+„In MOCO gelöscht“. Mit „Erneut senden“ wird die Buchung im Zielsystem dann ebenfalls gelöscht.
+
+#### Tests
+
+`Ledger` nimmt einen Pfad; Tests übergeben `":memory:"`. Zu prüfen sind mindestens: Zeile nach Erfolg und
+nach Warnung, `pending` bei einer Ausnahme mitten im Aufruf, Vorrang des Protokolls vor der Beschreibung,
+Erneut senden je Aktion, Als erledigt markieren, verwaiste Zeilen und das Einspielen einer Schema-Version.
 
 ### 6. Verhalten bei Fehlern (umgesetzt)
 
