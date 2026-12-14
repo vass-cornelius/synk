@@ -268,7 +268,11 @@ function connected() { return state.status && state.status.connected; }
 
 function switchView(view) {
   state.view = view;
-  for (const b of $$('.seg')) b.classList.toggle('active', b.dataset.view === view);
+  for (const b of $$('.seg')) {
+    const on = b.dataset.view === view;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  }
   for (const v of ['day', 'week', 'settings']) $(`#view-${v}`).classList.toggle('hidden', v !== view);
   $('#datenav').style.visibility = view === 'settings' ? 'hidden' : '';
   if (view === 'settings') loadSettings();
@@ -618,6 +622,7 @@ async function toggleJiraMenu(force) {
   const menu = $('#jira-menu');
   const open = force !== undefined ? force : menu.classList.contains('hidden');
   menu.classList.toggle('hidden', !open);
+  $('#jira-recent-btn').setAttribute('aria-expanded', String(open));
   if (!open) return;
   if (!state.jiraRecent) {
     menu.innerHTML = '<div class="m-empty">Loading your recent tickets…</div>';
@@ -800,6 +805,7 @@ async function saveEntry(ev) {
   $('span', btn).textContent = 'Saving…';
   try {
     const r = await api('/api/entries', { method: 'POST', body });
+    forgetWeek();
     if (r.warning) toast(r.warning, 'warn', 8000);
     else toast(`Saved ${r.start}–${r.end} to Moco${r.jira_logged ? ' · JIRA worklog added' : ''}`);
     $('#f-jira').value = '';
@@ -921,6 +927,7 @@ function reportChange(done, r) {
 }
 
 async function afterChange(dayISO, before) {
+  forgetWeek();
   endEdit();
   state.jiraRecent = null;
   await loadDay();
@@ -986,7 +993,10 @@ async function deleteEntry() {
 
 async function loadWeek() {
   const seq = ++state.seq.week;
-  $('#week-grid').innerHTML = '<div class="skeleton" style="height:220px"></div>';
+  // Already have this week? Show it right away and refresh it quietly, like the day view does.
+  const shown = !!state.week && state.week.from <= state.date && state.date <= state.week.to;
+  if (shown) renderWeek();
+  else $('#week-grid').innerHTML = '<div class="skeleton" style="height:220px"></div>';
   try {
     const data = await api(`/api/week?date=${state.date}`);
     if (seq !== state.seq.week) return;
@@ -994,8 +1004,15 @@ async function loadWeek() {
     renderWeek();
   } catch (e) {
     if (seq !== state.seq.week) return;
-    $('#week-grid').innerHTML = `<div class="empty"><strong>Could not load the week</strong>${esc(e.message)}</div>`;
+    if (shown) toast(`Could not refresh the week: ${e.message}`, 'warn', 7000);
+    else $('#week-grid').innerHTML = `<div class="empty"><strong>Could not load the week</strong>${esc(e.message)}</div>`;
   }
+}
+
+/** Drop the stored week after an entry changed, so the week view never shows outdated hours. */
+function forgetWeek() {
+  state.week = null;
+  state.seq.week++;  // a week load still in flight may predate the change: ignore its result
 }
 
 /** Tooltip for one project on one day: header line, then its entries (the day view has the full details). */
@@ -1147,6 +1164,7 @@ async function saveSettings(ev) {
     state.status = st;
     state.projects = null;
     state.jiraRecent = null;
+    forgetWeek();  // the settings may point at another Moco account
     renderConn();
     if (st.connected) {
       $('#settings-status').textContent = '';

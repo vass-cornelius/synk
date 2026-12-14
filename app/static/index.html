@@ -39,9 +39,9 @@
     </div>
 
     <nav class="segmented" role="tablist" aria-label="Views">
-      <button type="button" class="seg active" data-view="day" role="tab">Day</button>
-      <button type="button" class="seg" data-view="week" role="tab">Week</button>
-      <button type="button" class="seg" data-view="settings" role="tab">Settings</button>
+      <button type="button" class="seg active" data-view="day" role="tab" id="tab-day" aria-controls="view-day" aria-selected="true">Day</button>
+      <button type="button" class="seg" data-view="week" role="tab" id="tab-week" aria-controls="view-week" aria-selected="false">Week</button>
+      <button type="button" class="seg" data-view="settings" role="tab" id="tab-settings" aria-controls="view-settings" aria-selected="false">Settings</button>
     </nav>
 
     <div class="datenav" id="datenav">
@@ -70,7 +70,7 @@
 
   <main>
     <!-- DAY -->
-    <section class="view" id="view-day">
+    <section class="view" id="view-day" role="tabpanel" aria-labelledby="tab-day">
       <div class="day-layout">
         <div class="panel entries-panel">
           <div class="panel-head">
@@ -110,7 +110,7 @@
             <label for="f-jira">JIRA ticket <span class="optional">optional</span></label>
             <div class="input-row">
               <input id="f-jira" placeholder="PROJ-123" spellcheck="false" autocapitalize="characters">
-              <button type="button" class="btn ghost" id="jira-recent-btn" aria-haspopup="listbox">Recent</button>
+              <button type="button" class="btn ghost" id="jira-recent-btn" aria-haspopup="listbox" aria-controls="jira-menu" aria-expanded="false">Recent</button>
             </div>
             <div class="hint" id="jira-status"></div>
             <div class="menu hidden" id="jira-menu" role="listbox"></div>
@@ -150,7 +150,7 @@
     </section>
 
     <!-- WEEK -->
-    <section class="view hidden" id="view-week">
+    <section class="view hidden" id="view-week" role="tabpanel" aria-labelledby="tab-week">
       <div class="panel week-panel">
         <div class="panel-head">
           <div>
@@ -168,7 +168,7 @@
     </section>
 
     <!-- SETTINGS -->
-    <section class="view hidden" id="view-settings">
+    <section class="view hidden" id="view-settings" role="tabpanel" aria-labelledby="tab-settings">
       <form class="settings" id="settings-form" autocomplete="off" novalidate>
         <div class="panel">
           <h2>Moco</h2>
