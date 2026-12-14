@@ -280,7 +280,7 @@ main { padding: 20px 24px 40px; }
 .e-hours { font: 600 13px var(--mono); font-variant-numeric: tabular-nums; }
 .e-task { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .e-task.nonbill { font-style: italic; }
-.jira-chip {
+.link-chip {
   display: inline-block; font: 600 11.5px var(--mono); padding: 1px 6px; margin-right: 6px;
   border-radius: 5px; background: var(--accent-weak); color: var(--accent); vertical-align: 1px;
 }

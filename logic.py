@@ -4,13 +4,9 @@ from datetime import datetime, timedelta, date
 from typing import Optional, List, Dict, Any, Tuple
 
 import requests
-from requests.auth import HTTPBasicAuth
-from jira import JIRA, JIRAError
 
-# --- CUSTOM EXCEPTION ---
-class SynkError(Exception):
-    """Custom exception for application-specific errors to allow for graceful exit."""
-    pass
+from connectors import Booking, Connector, SyncResult, connector_class, description_prefixes, read_links
+from errors import SynkError  # noqa: F401  (re-exported: the CLI, the app and the tests import it from here)
 
 # --- API HELPER FUNCTIONS ---
 def moco_get(session, moco_subdomain, endpoint, params=None):
@@ -58,22 +54,6 @@ def moco_delete(session, moco_subdomain, endpoint):
         return response
     except requests.exceptions.RequestException as e:
         raise SynkError(f"Moco API Error deleting entry: {_moco_error_text(e)}") from e
-
-def search_jira_issues(jql, jira_server, auth, max_results=5):
-    """Searches for JIRA issues using the REST API."""
-    url = f"{jira_server}/rest/api/3/search/jql"
-    headers = {"Accept": "application/json"}
-    query = {'jql': jql, 'maxResults': max_results, 'fields': 'summary'}
-
-    try:
-        response = requests.get(url, headers=headers, params=query, auth=auth)
-        response.raise_for_status()
-        return response.json().get('issues', [])
-    except requests.exceptions.RequestException as e:
-        # This is a non-fatal error during an interactive search, so just printing is fine.
-        # In a real UI, this would be a warning. In tests, we can check for it.
-        print(f"[bold yellow]⚠️ JIRA Search Warning:[/bold yellow] {e}")
-        return []
 
 def format_hours(hours: float) -> str:
     """Formats decimal hours as H:MM, e.g. 1.5 -> "1:30"."""
@@ -192,6 +172,8 @@ class TimeTracker:
         self.moco_session = config["moco_session"]
         self.moco_subdomain = config["moco_subdomain"]
         self.moco_user_id = config["moco_user_id"]
+        # The connected connectors (JIRA, ...), in the order of connectors.CONNECTORS.
+        self.connectors: List[Connector] = list(config.get("connectors") or [])
 
     def get_last_activity(self, for_date: date) -> Optional[Dict[str, Any]]:
         """Fetch the entire object of the last recorded entry for the user on a specific date."""
@@ -350,40 +332,6 @@ class TimeTracker:
 
         return tasks_display, default_task
 
-    def _jira_instance(self, jira_key: str) -> Optional[Dict[str, Any]]:
-        """The configured JIRA instance whose project keys include the ticket's prefix."""
-        ticket_prefix = jira_key.split('-')[0].upper()
-        return next((cfg for cfg in self.config["jira_instances"].values() if ticket_prefix in cfg['keys']), None)
-
-    def verify_jira_ticket(self, jira_id_input: str) -> Optional[Tuple[Any, str, JIRA]]:
-        """Verifies a JIRA ticket ID and returns the issue object and client."""
-        ticket_prefix = jira_id_input.split('-')[0].upper()
-        target_instance = self._jira_instance(jira_id_input)
-
-        if not target_instance:
-            raise SynkError(f"No JIRA instance configured for project key '{ticket_prefix}'. Check your .env file.")
-
-        search_results = search_jira_issues(f'key = "{jira_id_input.upper()}"', target_instance['server'], target_instance['auth'], max_results=1)
-
-        if search_results:
-            jira_issue_data = search_results[0]
-            jira_id = jira_issue_data['key']
-            jira_client = target_instance['client']
-            return jira_client.issue(jira_id), jira_id, jira_client, jira_issue_data['fields']['summary']
-
-        return None
-
-    def search_recent_jira_issues(self) -> List[Dict[str, Any]]:
-        """Searches for recent JIRA issues across all configured instances."""
-        all_recent_issues = []
-        for name, jira_config in self.config["jira_instances"].items():
-            jql_query = 'assignee = currentUser() AND (status = "In Progress" OR updated >= -14d) ORDER BY updated DESC'
-            issues = search_jira_issues(jql_query, jira_config['server'], jira_config['auth'], max_results=5)
-            for issue in issues:
-                issue['instance_name'] = name
-            all_recent_issues.extend(issues)
-        return all_recent_issues
-
     def get_start_time_suggestion(self, last_activity: Optional[Dict[str, Any]]) -> Optional[str]:
         """Determines the suggested start time based on the last activity."""
         if last_activity:
@@ -458,14 +406,25 @@ class TimeTracker:
         if max_duration_minutes is not None and duration_minutes > max_duration_minutes:
             raise ValueError(f"Duration must not exceed {max_duration_minutes} minutes ({max_duration_minutes/60:.1f} hours).")
 
+    # --- Saving, changing and deleting entries ---
+    #
+    # An entry is written to Moco first; Moco is the source of truth. Each connector (JIRA, ...) then
+    # mirrors it. A connector's problems never undo the Moco change: they come back as warnings.
+    #
+    # entry_data holds selected_project, selected_task, comment, start_time, end_time, duration_hours
+    # and links: {connector id: values}, e.g. {"jira": {"jira_key": "PROJ-1"}}, as resolved by the
+    # connectors. previous describes an entry before a change: start_time, end_time, hours, comment and
+    # links, as read back from its Moco description (see describe_activity).
+
+    def connector(self, connector_id: str) -> Optional[Connector]:
+        return next((c for c in self.connectors if c.id == connector_id), None)
+
     @staticmethod
     def entry_description(entry_data: Dict[str, Any]) -> Tuple[str, str]:
         """The Moco description of an entry, e.g. "PROJ-1 Fix login (0900-1000)", and its time part "(0900-1000)"."""
-        start_time_hhmm = entry_data.get('start_time', 'N/A').replace(':', '')
-        end_time_hhmm = entry_data.get('end_time', 'N/A').replace(':', '')
-        time_part = f"({start_time_hhmm}-{end_time_hhmm})"
-        desc_parts = [part for part in [entry_data.get('jira_id'), entry_data.get('comment'), time_part] if part]
-        return " ".join(desc_parts), time_part
+        time_part = time_part_of(entry_data.get('start_time'), entry_data.get('end_time'))
+        desc_parts = [*description_prefixes(entry_data.get('links')), entry_data.get('comment'), time_part]
+        return " ".join(part for part in desc_parts if part), time_part
 
     @staticmethod
     def _moco_payload(work_date: date, entry_data: Dict[str, Any], description: str) -> Dict[str, Any]:
@@ -478,147 +437,110 @@ class TimeTracker:
         }
 
     @staticmethod
-    def _worklog_fields(work_date: date, entry_data: Dict[str, Any], time_part: str) -> Dict[str, Any]:
-        """What Synk writes to a JIRA worklog for an entry: duration, comment with the time part, local start."""
-        start_dt = datetime.strptime(entry_data['start_time'], "%H:%M")
-        return {
-            "timeSpentSeconds": int(entry_data["duration_hours"] * 3600),
-            "comment": f"{entry_data.get('comment', '')} {time_part}".strip(),
-            "started": datetime.combine(work_date, start_dt.time()).astimezone(),
-        }
+    def booking(work_date: date, entry_data: Dict[str, Any]) -> Booking:
+        """What connectors are told about an entry."""
+        return Booking(work_date=work_date, start_time=entry_data.get('start_time'), end_time=entry_data.get('end_time'),
+                       hours=entry_data.get('duration_hours') or 0, comment=entry_data.get('comment') or '',
+                       project=entry_data.get('selected_project'), task=entry_data.get('selected_task'))
 
-    def save_entry(self, work_date: date, entry_data: Dict[str, Any]):
-        """Saves the time entry to Moco and JIRA."""
-        description, time_part = self.entry_description(entry_data)
+    @staticmethod
+    def previous_booking(work_date: date, previous: Dict[str, Any]) -> Booking:
+        return Booking(work_date=work_date, start_time=previous.get('start_time'), end_time=previous.get('end_time'),
+                       hours=previous.get('hours') or 0, comment=previous.get('comment') or '')
 
-        # Save to Moco
+    def _sync(self, connector_id: str, action, result: SyncResult) -> None:
+        """Runs one connector's part; any error it lets through becomes a warning, so the others still run."""
+        connector = self.connector(connector_id)
+        if connector is None:
+            cls = connector_class(connector_id)
+            name = cls.name if cls else connector_id
+            result.warnings.append(f"{name} isn't set up in Synk, so it wasn't changed; check it yourself.")
+            return
+        try:
+            result.extend(action(connector))
+        except Exception as e:  # a connector must never break the Moco booking
+            result.warnings.append(f"{connector.name}: {getattr(e, 'text', None) or e}")
+
+    def save_entry(self, work_date: date, entry_data: Dict[str, Any]) -> Dict[str, List[str]]:
+        """Saves the entry to Moco, then to each linked connector. Moco errors raise SynkError."""
+        description, _ = self.entry_description(entry_data)
         moco_post(self.moco_session, self.moco_subdomain, "activities",
                   data=self._moco_payload(work_date, entry_data, description))
 
-        # Save to JIRA
-        if entry_data.get("jira_issue"):
-            try:
-                jira_client = entry_data["jira_client"]
-                jira_client.add_worklog(issue=entry_data["jira_issue"], **self._worklog_fields(work_date, entry_data, time_part))
-            except JIRAError as e:
-                # Re-raise as a SynkError to be caught by the main loop
-                raise SynkError(f"Failed to add JIRA worklog: {e.text}") from e
-
-    # --- Changing and deleting entries ---
+        result = SyncResult()
+        booking = self.booking(work_date, entry_data)
+        for connector_id, values in (entry_data.get('links') or {}).items():
+            self._sync(connector_id, lambda c, v=values: c.create(booking, v), result)
+        return {"notes": result.notes, "warnings": result.warnings}
 
     def get_activity(self, activity_id: int) -> Dict[str, Any]:
         """Fetches one Moco entry by id."""
         return moco_get(self.moco_session, self.moco_subdomain, f"activities/{int(activity_id)}")
 
-    def find_jira_worklog(self, jira_key: str, work_date: date, start_time: str, end_time: Optional[str] = None):
-        """
-        Finds the worklog Synk added for an entry: logged by you on jira_key, starting at
-        work_date + start_time (local time). If several match, only the one whose comment has the
-        entry's time part, e.g. "(0900-1000)", counts. Returns None if there is none or it is ambiguous.
-        """
-        instance = self._jira_instance(jira_key)
-        if not instance:
-            return None
-        client = instance['client']
-        me = client.myself() or {}
-        my_ids = {me.get(k) for k in ('accountId', 'name', 'key')} - {None}
-        expected = datetime.combine(work_date, datetime.strptime(start_time, "%H:%M").time())
-
-        candidates = []
-        for worklog in client.worklogs(jira_key):
-            raw = getattr(worklog, 'raw', None) or {}
-            author = raw.get('author') or {}
-            if not my_ids & {author.get(k) for k in ('accountId', 'name', 'key')}:
-                continue
-            try:
-                started = datetime.strptime(raw.get('started') or '', "%Y-%m-%dT%H:%M:%S.%f%z")
-            except ValueError:
-                continue
-            if started.astimezone().replace(tzinfo=None, second=0, microsecond=0) == expected:
-                candidates.append(worklog)
-
-        if len(candidates) > 1 and end_time:
-            time_part = f"({start_time.replace(':', '')}-{end_time.replace(':', '')})"
-            candidates = [w for w in candidates if time_part in str((w.raw or {}).get('comment') or '')]
-        return candidates[0] if len(candidates) == 1 else None
-
-    def _previous_worklog(self, work_date: date, previous: Dict[str, Any], warnings: List[str]):
-        """The JIRA worklog of the entry as it was before the change, or None (with a warning why)."""
-        old_key = previous.get('jira_id')
-        if not old_key:
-            return None
-        if not self._jira_instance(old_key):
-            warnings.append(f"No JIRA instance is configured for {old_key}; check its worklog in JIRA yourself.")
-            return None
-        if not previous.get('start_time'):
-            warnings.append(f"This entry had no start time, so its worklog on {old_key} can't be found; check it in JIRA yourself.")
-            return None
-        try:
-            worklog = self.find_jira_worklog(old_key, work_date, previous['start_time'], previous.get('end_time'))
-        except (JIRAError, requests.exceptions.RequestException) as e:
-            warnings.append(f"Could not read the worklogs of {old_key}: {getattr(e, 'text', None) or e}")
-            return None
-        if worklog is None:
-            warnings.append(f"Could not find your worklog on {old_key} starting at {previous['start_time']}; check it in JIRA yourself.")
-        return worklog
-
     def update_entry(self, work_date: date, activity_id: int, entry_data: Dict[str, Any],
                      previous: Dict[str, Any]) -> Dict[str, List[str]]:
         """
-        Changes an existing Moco entry and keeps its JIRA worklog in step.
-
-        previous describes the entry before the change: its jira_id, start_time and end_time
-        (as parsed from its Moco description). The worklog is updated in place if the ticket stays
-        the same, or moved (deleted on the old ticket, added on the new one) if it changes.
-        A worklog that can't be found is never added a second time, to avoid double booking.
-
-        Moco errors raise SynkError. JIRA problems don't undo the Moco change: they are returned
-        as warnings, next to notes on what was done in JIRA.
+        Changes an existing Moco entry and keeps every connector in step: those linked before or after
+        the change. Moco errors raise SynkError; connector problems come back as warnings.
         """
-        description, time_part = self.entry_description(entry_data)
+        description, _ = self.entry_description(entry_data)
         moco_put(self.moco_session, self.moco_subdomain, f"activities/{int(activity_id)}",
                  data=self._moco_payload(work_date, entry_data, description))
 
-        notes: List[str] = []
-        warnings: List[str] = []
-        old_key = (previous.get('jira_id') or '').upper() or None
-        new_key = entry_data.get('jira_id')
-        worklog = self._previous_worklog(work_date, previous, warnings)
-        fields = self._worklog_fields(work_date, entry_data, time_part) if new_key else None
-
-        if new_key and old_key == new_key.upper():
-            if worklog is not None:
-                try:
-                    worklog.update(fields={**fields, "started": fields["started"].strftime("%Y-%m-%dT%H:%M:%S.000%z")})
-                    notes.append(f"JIRA worklog on {new_key} updated")
-                except (JIRAError, requests.exceptions.RequestException) as e:
-                    warnings.append(f"Could not update the worklog on {new_key}: {getattr(e, 'text', None) or e}")
-            return {"notes": notes, "warnings": warnings}
-
-        if worklog is not None:
-            try:
-                worklog.delete()
-                notes.append(f"JIRA worklog on {old_key} removed")
-            except (JIRAError, requests.exceptions.RequestException) as e:
-                warnings.append(f"Could not remove the worklog on {old_key}: {getattr(e, 'text', None) or e}")
-        if new_key and entry_data.get("jira_issue"):
-            try:
-                entry_data["jira_client"].add_worklog(issue=entry_data["jira_issue"], **fields)
-                notes.append(f"JIRA worklog added on {new_key}")
-            except JIRAError as e:
-                warnings.append(f"Could not add the worklog on {new_key}: {e.text}")
-        return {"notes": notes, "warnings": warnings}
+        result = SyncResult()
+        booking = self.booking(work_date, entry_data)
+        before = self.previous_booking(work_date, previous)
+        new_links = entry_data.get('links') or {}
+        old_links = previous.get('links') or {}
+        for connector_id in dict.fromkeys([*old_links, *new_links]):
+            self._sync(connector_id, lambda c, cid=connector_id: c.update(
+                booking, new_links.get(cid), before, old_links.get(cid)), result)
+        return {"notes": result.notes, "warnings": result.warnings}
 
     def delete_entry(self, work_date: date, activity_id: int, previous: Dict[str, Any]) -> Dict[str, List[str]]:
-        """Deletes a Moco entry and the JIRA worklog Synk added for it (see update_entry for previous)."""
+        """Deletes a Moco entry and what the connectors added for it (see update_entry for previous)."""
         moco_delete(self.moco_session, self.moco_subdomain, f"activities/{int(activity_id)}")
-        notes: List[str] = []
-        warnings: List[str] = []
-        worklog = self._previous_worklog(work_date, previous, warnings)
-        if worklog is not None:
-            try:
-                worklog.delete()
-                notes.append(f"JIRA worklog on {previous['jira_id']} removed")
-            except (JIRAError, requests.exceptions.RequestException) as e:
-                warnings.append(f"Could not remove the worklog on {previous['jira_id']}: {getattr(e, 'text', None) or e}")
-        return {"notes": notes, "warnings": warnings}
+        result = SyncResult()
+        before = self.previous_booking(work_date, previous)
+        for connector_id, values in (previous.get('links') or {}).items():
+            self._sync(connector_id, lambda c, v=values: c.delete(before, v), result)
+        return {"notes": result.notes, "warnings": result.warnings}
+
+
+# --- READING MOCO DESCRIPTIONS ---
+
+TIME_PART_RE = re.compile(r"\((\d{4})-(\d{4})\)")
+TIME_PART_TRAILING_RE = re.compile(r"\s*\(\d{4}-\d{4}\)$")
+
+
+def time_part_of(start_time: Optional[str], end_time: Optional[str]) -> str:
+    """The "(0900-1000)" part Synk adds to descriptions."""
+    return f"({(start_time or 'N/A').replace(':', '')}-{(end_time or 'N/A').replace(':', '')})"
+
+
+def build_description(links: Optional[Dict[str, Dict[str, Any]]], comment: Optional[str], start: str, end: str) -> str:
+    """The description TimeTracker.save_entry writes, e.g. "PROJ-1 Fix login (0900-1000)"."""
+    return TimeTracker.entry_description({"links": links, "comment": comment, "start_time": start, "end_time": end})[0]
+
+
+def describe_activity(activity: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Reads a Moco entry's description back: start and end ("09:00"), the description without its time
+    part, the comment (without what connectors put in front) and links: {connector id: values}.
+    """
+    description = activity.get("description") or ""
+    start = end = None
+    match = TIME_PART_RE.search(description)
+    if match:
+        s, e = match.groups()
+        start, end = f"{s[:2]}:{s[2:]}", f"{e[:2]}:{e[2:]}"
+    clean = TIME_PART_TRAILING_RE.sub("", description).strip()
+    links, comment = read_links(clean)
+    return {"start_time": start, "end_time": end, "description": clean, "comment": comment, "links": links}
+
+
+def previous_entry(activity: Dict[str, Any]) -> Dict[str, Any]:
+    """What TimeTracker.update_entry/delete_entry need to know about a Moco entry before the change."""
+    described = describe_activity(activity)
+    return {"start_time": described["start_time"], "end_time": described["end_time"],
+            "hours": activity.get("hours") or 0, "comment": described["comment"], "links": described["links"]}

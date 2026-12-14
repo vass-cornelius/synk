@@ -16,6 +16,8 @@ sys.path.insert(0, str(APP_DIR))
 from dotenv import dotenv_values  # noqa: E402
 
 import service as svc  # noqa: E402
+from connectors.base import Option  # noqa: E402
+from connectors.jira import JiraConnector  # noqa: E402
 from logic import SynkError, TimeTracker  # noqa: E402
 from server import SynkServer  # noqa: E402
 
@@ -34,7 +36,7 @@ PROJECT = {
 def make_tracker(**overrides):
     config = {
         "moco_session": MagicMock(), "moco_subdomain": "acme", "moco_user_id": 7,
-        "default_task_name": "^CH: Main", "task_filter_regex": "^MK:", "jira_instances": {},
+        "default_task_name": "^CH: Main", "task_filter_regex": "^MK:", "connectors": [],
         "min_duration_minutes": 15, "max_duration_minutes": 180,
         "duration_rounding_increment": 0.25, "project_duration_rules": {},
     }
@@ -48,6 +50,14 @@ def service(tmp_path):
     s.tracker = make_tracker()
     s.config = s.tracker.config
     return s
+
+
+def with_jira(service, summary="Summary"):
+    """Connects a JIRA connector whose tickets all exist (check is mocked)."""
+    jira = JiraConnector({"work": {"name": "work", "keys": ["PROJ"], "client": MagicMock()}})
+    jira.check = MagicMock(side_effect=lambda field, value: Option(value=value.upper(), label=summary, group="work"))
+    service.tracker.connectors = [jira]
+    return jira
 
 
 # --- input helpers -------------------------------------------------------------
@@ -77,7 +87,9 @@ def test_format_activity_parses_time_and_jira():
     })
     assert out["start"] == "09:00" and out["end"] == "09:30"
     assert out["description"] == "PROJ-12 Fix login"
-    assert out["jira_key"] == "PROJ-12"
+    assert out["comment"] == "Fix login"
+    assert out["links"] == [{"connector": "jira", "name": "JIRA", "values": {"jira_key": "PROJ-12"},
+                             "label": "PROJ-12", "undo": "PROJ-12 worklog"}]
     assert out["task"] == "CH: Main"
     assert out["customer"] == "ACME"
 
@@ -181,7 +193,9 @@ def test_planning_failure_keeps_booked_hours(service):
 
 def test_duration_applies_rounding_and_rules(service):
     service._project_by_id[1] = PROJECT
-    r = service.duration("900", "10:08", project_id=1, day=date(2026, 11, 30), jira_key="proj-1", comment="Work")
+    with_jira(service)
+    r = service.duration("900", "10:08", project_id=1, day=date(2026, 11, 30),
+                         links={"jira": {"jira_key": "proj-1"}}, comment="Work")
     assert r == {"start": "09:00", "end": "10:15", "hours": 1.25, "description": "PROJ-1 Work (0900-1015)"}
     with pytest.raises(svc.ApiError, match="must not exceed"):
         service.duration("900", "4", project_id=1, day=date(2026, 11, 30))
@@ -227,7 +241,7 @@ def test_projects_hide_unplanned_shows_all_when_planning_fails(service):
 
 def test_save_entry_builds_original_entry_data(service):
     service._project_by_id[1] = PROJECT
-    service.tracker.save_entry = MagicMock()
+    service.tracker.save_entry = MagicMock(return_value={"notes": [], "warnings": []})
     result = service.save_entry({"date": "2026-11-30", "project_id": 1, "task_id": 100,
                                  "comment": "Daily", "start": "0900", "end": "0915"})
     assert result["saved"] and result["start"] == "09:00" and result["end"] == "09:15"
@@ -235,25 +249,50 @@ def test_save_entry_builds_original_entry_data(service):
     assert day == date(2026, 11, 30)
     assert entry["selected_task"]["id"] == 100
     assert entry["duration_hours"] == 0.25
-    assert entry["jira_id"] is None
+    assert entry["links"] == {}
 
 
 def test_save_entry_reports_partial_jira_failure(service):
     service._project_by_id[1] = PROJECT
-    service.tracker.verify_jira_ticket = MagicMock(return_value=("issue", "PROJ-1", "client", "Summary"))
-    service.tracker.save_entry = MagicMock(side_effect=SynkError("Failed to add JIRA worklog: nope"))
-    result = service.save_entry({"date": "2026-11-30", "project_id": 1, "task_id": 100, "jira_key": "proj-1",
-                                 "start": "0900", "end": "1000"})
-    assert result["saved"] and not result["jira_logged"]
-    assert "JIRA worklog failed" in result["warning"]
+    with_jira(service)
+    service.tracker.save_entry = MagicMock(return_value={"notes": [], "warnings": ["Could not add the worklog on PROJ-1: nope"]})
+    result = service.save_entry({"date": "2026-11-30", "project_id": 1, "task_id": 100,
+                                 "links": {"jira": {"jira_key": "proj-1"}}, "start": "0900", "end": "1000"})
+    assert service.tracker.save_entry.call_args[0][1]["links"] == {"jira": {"jira_key": "PROJ-1"}}
+    assert result["saved"] and result["warning"] == "Could not add the worklog on PROJ-1: nope"
 
 
 def test_save_entry_unknown_jira(service):
     service._project_by_id[1] = PROJECT
-    service.tracker.verify_jira_ticket = MagicMock(return_value=None)
+    jira = with_jira(service)
+    jira.check.side_effect = SynkError("JIRA ticket 'PROJ-9' not found.")
+    service.tracker.save_entry = MagicMock()
     with pytest.raises(svc.ApiError, match="not found"):
-        service.save_entry({"date": "2026-11-30", "project_id": 1, "task_id": 100, "jira_key": "PROJ-9",
-                            "start": "0900", "end": "1000"})
+        service.save_entry({"date": "2026-11-30", "project_id": 1, "task_id": 100,
+                            "links": {"jira": {"jira_key": "PROJ-9"}}, "start": "0900", "end": "1000"})
+    service.tracker.save_entry.assert_not_called()
+
+
+def test_connector_check_and_options(service):
+    jira = with_jira(service, summary="Fix login")
+    assert service.connector_check("jira", "jira_key", "proj-1") == {"value": "PROJ-1", "label": "Fix login", "group": "work"}
+    jira.check.side_effect = SynkError("JIRA ticket 'PROJ-9' not found.")
+    with pytest.raises(svc.ApiError) as err:
+        service.connector_check("jira", "jira_key", "PROJ-9")
+    assert err.value.status == 404
+    jira.options = MagicMock(return_value=[Option("PROJ-3", "Recent one", "work")])
+    assert service.connector_options("jira", "jira_key")["options"][0]["value"] == "PROJ-3"
+    with pytest.raises(svc.ApiError, match="no field"):
+        service.connector_options("jira", "nope")
+    with pytest.raises(svc.ApiError, match="isn't set up"):
+        service.connector_check("vertec", "phase", "x")
+
+
+def test_status_and_projects_list_connectors(service):
+    with_jira(service)
+    status = service.status()
+    assert status["connectors"][0]["id"] == "jira" and status["connectors"][0]["summary"] == "1 JIRA"
+    assert status["connectors"][0]["fields"][0]["name"] == "jira_key"
 
 
 WRONG_TICKET = {"id": 55, "date": "2026-11-30", "hours": 1.0, "description": "PROJ-1 Fix login (0900-1000)",
@@ -269,23 +308,25 @@ def _edit_service(service, activity):
 
 def test_update_entry_changes_wrong_jira_ticket(service):
     _edit_service(service, WRONG_TICKET)
-    service.tracker.verify_jira_ticket = MagicMock(return_value=("issue", "PROJ-2", "client", "Summary"))
-    result = service.update_entry({"id": 55, "project_id": 1, "task_id": 100, "jira_key": "proj-2",
+    with_jira(service)
+    result = service.update_entry({"id": 55, "project_id": 1, "task_id": 100, "links": {"jira": {"jira_key": "proj-2"}},
                                    "comment": "Fix login", "start": "09:00", "end": "10:00"})
     day, activity_id, entry, previous = service.tracker.update_entry.call_args[0]
     assert (day, activity_id) == (date(2026, 11, 30), 55)
-    assert entry["jira_id"] == "PROJ-2" and entry["jira_issue"] == "issue"
-    assert previous == {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"}
+    assert entry["links"] == {"jira": {"jira_key": "PROJ-2"}}
+    assert previous == {"links": {"jira": {"jira_key": "PROJ-1"}}, "start_time": "09:00", "end_time": "10:00",
+                        "hours": 1.0, "comment": "Fix login"}
     assert result["saved"] and result["warning"] is None
 
 
 def test_update_entry_removes_wrong_jira_ticket(service):
     _edit_service(service, WRONG_TICKET)
-    service.update_entry({"id": 55, "project_id": 1, "task_id": 100, "jira_key": "",
+    with_jira(service)
+    service.update_entry({"id": 55, "project_id": 1, "task_id": 100, "links": {"jira": {"jira_key": ""}},
                           "comment": "Fix login", "start": "09:00", "end": "10:00"})
     _day, _id, entry, previous = service.tracker.update_entry.call_args[0]
-    assert entry["jira_id"] is None and entry["jira_issue"] is None
-    assert previous["jira_id"] == "PROJ-1"
+    assert entry["links"] == {}
+    assert previous["links"] == {"jira": {"jira_key": "PROJ-1"}}
 
 
 def test_update_entry_uses_the_entry_date_not_the_payload(service):
@@ -315,7 +356,8 @@ def test_delete_entry_passes_previous_jira_ticket(service):
     service.tracker.delete_entry = MagicMock(return_value={"notes": ["JIRA worklog on PROJ-1 removed"], "warnings": []})
     result = service.delete_entry({"id": 55})
     assert service.tracker.delete_entry.call_args[0] == (date(2026, 11, 30), 55,
-        {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+        {"links": {"jira": {"jira_key": "PROJ-1"}}, "start_time": "09:00", "end_time": "10:00",
+         "hours": 1.0, "comment": "Fix login"})
     assert result == {"deleted": True, "notes": ["JIRA worklog on PROJ-1 removed"], "warning": None}
 
 

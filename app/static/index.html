@@ -106,15 +106,8 @@
             <select id="f-task"></select>
           </div>
 
-          <div class="field" id="jira-field">
-            <label for="f-jira">JIRA ticket <span class="optional">optional</span></label>
-            <div class="input-row">
-              <input id="f-jira" placeholder="PROJ-123" spellcheck="false" autocapitalize="characters">
-              <button type="button" class="btn ghost" id="jira-recent-btn" aria-haspopup="listbox" aria-controls="jira-menu" aria-expanded="false">Recent</button>
-            </div>
-            <div class="hint" id="jira-status"></div>
-            <div class="menu hidden" id="jira-menu" role="listbox"></div>
-          </div>
+          <!-- Fields of the connectors (JIRA, …), rendered by app.js from what the server reports. -->
+          <div id="connector-fields"></div>
 
           <div class="field">
             <label for="f-comment">Comment</label>
