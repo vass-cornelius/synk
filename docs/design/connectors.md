@@ -1,6 +1,9 @@
 # Konzept: Connectors für zusätzliche Zeiterfassungssysteme
 
-Status: Entwurf · Stand: 2026-12-14
+Status: Schnittstelle umgesetzt, Jira als erster Connector · Stand: 2026-12-14
+
+Wie man einen Connector schreibt, steht in der [Anleitung](../connectors.md). Dieses Dokument hält fest,
+warum die Schnittstelle so aussieht und was noch geplant ist.
 
 ## Ausgangslage
 
@@ -12,65 +15,67 @@ Für mehrere Projekte muss Zeit neben MOCO und Jira zusätzlich in Kundensysteme
   Dokumentation ist spärlich, aber ein bestehendes SBB-Python-Projekt nutzt sie. Pro Buchung wird ein Favorit
   gewählt. Die Favoriten lassen sich über die API lesen.
 
-Heute werden diese Einträge von Hand aus MOCO übertragen. Ziel ist, dass Synk sie beim Buchen mitschreibt, und
-dass weitere Systeme dazukommen können, ohne den Kern jedes Mal umzubauen.
+Bisher werden diese Einträge von Hand aus MOCO übertragen. Ziel ist, dass Synk sie beim Buchen mitschreibt,
+und dass weitere Systeme dazukommen können, ohne den Kern jedes Mal umzubauen.
 
-## Wie Synk heute integriert
+## Wie Synk integriert
 
-- **MOCO ist die Quelle der Wahrheit.** Jeder Eintrag entsteht zuerst in MOCO.
-- **Jira ist fest eingebaut**, an etwa vier Stellen:
-  - Formularvalidierung: `SynkService._entry_data` in `app/service.py`
-  - Schreiben: `TimeTracker.save_entry`, `update_entry`, `delete_entry` in `logic.py`
-  - Einstellungen: `JIRA_*` in `.env`
-  - Formular: `app/static/app.js`
-- **Die Verknüpfung MOCO ↔ Jira wird nicht gespeichert, sondern hergeleitet.** Die Ticketnummer steht in der
-  MOCO-Beschreibung, den Worklog findet `TimeTracker.find_jira_worklog` über Autor und Startzeit.
+- **MOCO ist die Quelle der Wahrheit.** Jeder Eintrag entsteht zuerst in MOCO, danach spiegeln ihn die
+  Connectors in ihre Systeme.
+- **Kern, Terminal-Tool und App kennen nur die Connector-Schnittstelle.** Ein Connector ist eine Klasse unter
+  `connectors/`, eingetragen in `connectors/__init__.py` (`CONNECTORS`).
+- **Ein Eintrag trägt seine Verknüpfungen** als `links: {connector-id: werte}`, z.B.
+  `{"jira": {"jira_key": "PROJ-1"}}`. Speichern, Ändern und Löschen in `logic.py` rufen jeden verknüpften
+  Connector auf.
+- **Jira ist der erste Connector** (`connectors/jira.py`) und die Vorlage für weitere.
 
-Diese Herleitung funktioniert nur, weil der Jira-Key in der Beschreibung steht. Eine Vertec-Phase oder ein
-SBB-Favorit lässt sich aus dem MOCO-Eintrag nicht zurückgewinnen. Ohne gespeicherte Verknüpfung könnten
-Einträge in Zusatzsystemen später nicht korrekt geändert oder gelöscht werden.
+Jira braucht keine gespeicherte Verknüpfung: Der Ticket-Key steht vorne in der MOCO-Beschreibung
+(`description_prefix`, `split_description`), und den Worklog findet `JiraConnector.find_worklog` über Autor
+und Startzeit. Eine Vertec-Phase oder ein SBB-Favorit lässt sich so nicht zurückgewinnen. Für diese Systeme
+braucht es das [Verknüpfungs-Protokoll](#5-lokales-verknüpfungs-protokoll-geplant).
 
 ## Konzept
 
-### 1. Connector-Schnittstelle
+### 1. Connector-Schnittstelle (umgesetzt)
 
 Ein Connector pro System, je eine Datei unter `connectors/`. Jeder Connector beschreibt sich selbst und kennt
-nur sein eigenes System:
+nur sein eigenes System (`connectors/base.py`):
 
-| Element | Zweck | Beispiel Vertec | Beispiel SBB |
-| --- | --- | --- | --- |
-| `id`, `name` | Kennung und Anzeigename | `vertec` | `sbb_fiori` |
-| `settings_schema` | Zugangsdaten | URL, Token | URL, Anmeldung |
-| `project_schema` | Einstellungen pro MOCO-Projekt | Vertec-Projekt, Standard-Phase | – |
-| `entry_fields(project_cfg)` | Felder pro Buchung | Phase | Favorit |
-| `options(field, context)` | Auswahllisten live aus dem Zielsystem, auch abhängige | Phasen des Projekts | Favoriten |
-| `create(entry) → external_ref` | Buchung anlegen | | |
-| `update(ref, entry)`, `delete(ref)` | Buchung ändern oder löschen | | |
-| `test_connection()` | Einstellungen prüfen | | |
+| Element | Zweck | Jira | Vertec (geplant) | SBB (geplant) |
+| --- | --- | --- | --- | --- |
+| `id`, `name` | Kennung (auch `.env`-Präfix) und Anzeigename | `jira` | `vertec` | `sbb_fiori` |
+| `settings_form()` | Einstellungen | Instanzen: Server, E-Mail, Token, Projektschlüssel | URL, Token | URL, Benutzer, Passwort, Personalnummer |
+| `from_env()`, `connect()` | Aus `.env` laden, Verbindung prüfen | | | |
+| `applies_to(project)` | Für welche MOCO-Projekte der Connector gilt | alle | zugeordnete | zugeordnete |
+| `fields(project)` | Felder pro Buchung | Ticket | Phase | Favorit |
+| `check(field, value)` | Wert nachschlagen und bestätigen | Ticket-Zusammenfassung | | |
+| `options(field, project)` | Werte zur Auswahl aus dem Zielsystem | eigene aktuelle Tickets | Phasen des Projekts | Favoriten |
+| `resolve(raw, project)` | Eingaben prüfen, Werte zum Buchen liefern | | | |
+| `create`, `update`, `delete` | Buchung anlegen, ändern, löschen; liefern `SyncResult` | Worklog | | |
+| `label`, `undo_note` | Anzeige der Verknüpfung in der App | „PROJ-1“ | | |
 
-Skizze:
+Felder pro Buchung sind bisher nur Freitext mit optionalem Format, Nachschlagen und Auswahlliste. Für Vertec
+und SBB kommt ein Auswahlfeld dazu.
 
-```python
-class Connector(Protocol):
-    id: str
-    name: str
-    settings_schema: List[Field]
-    project_schema: List[Field]
+### 2. Einstellungen (umgesetzt)
 
-    def entry_fields(self, project_cfg: dict) -> List[Field]: ...
-    def options(self, field: str, context: dict) -> List[Option]: ...
-    def create(self, entry: Entry, project_cfg: dict, fields: dict) -> str: ...
-    def update(self, ref: str, entry: Entry, project_cfg: dict, fields: dict) -> str: ...
-    def delete(self, ref: str) -> None: ...
-    def test_connection(self) -> None: ...
-```
+Ein Connector deklariert seine Einstellungen mit `SettingsForm` und `SettingField` (Typen `text`, `url`,
+`email`, `secret`; optional, Grossbuchstaben; `repeatable` für mehrere benannte Einträge wie die
+Jira-Instanzen). Die Basisklasse speichert sie in `.env`:
 
-Der Kern kennt weder Vertec noch SAP, nur diese Schnittstelle und eine fest eingetragene Liste der vorhandenen
-Connectors (`connectors/__init__.py`).
+- einfach: `<ID>_<FELD>`, z.B. `VERTEC_API_TOKEN`
+- mehrfach: `<ID>_INSTANCES="a,b"` und `<ID>_<NAME>_<FELD>`, z.B. `JIRA_WORK_API_TOKEN`
 
-### 2. Zuordnung pro Projekt
+Sie prüft Pflichtfelder und schickt Geheimnisse nie ans Formular. Die App rendert pro Connector ein Panel aus
+der Deklaration. Zugangsdaten liegen damit weiter in `.env`. Für Passwörter wie das der SBB-API wäre der
+macOS-Schlüsselbund besser (siehe [Offene Fragen](#offene-fragen)).
 
-In `settings.json` im State-Ordner. Zugangsdaten bleiben in `.env`, später eventuell im Schlüsselbund.
+### 3. Zuordnung pro Projekt (geplant)
+
+Die Schnittstelle hat dafür `applies_to(project)`, und die App blendet die Felder eines Connectors nur bei
+Projekten ein, für die er gilt. Jira gilt für alle Projekte. Für Vertec und SBB fehlt noch die Konfiguration,
+welches MOCO-Projekt zu welchem Connector gehört, mit Einstellungen pro Projekt. Geplant in `settings.json`
+im State-Ordner:
 
 ```json
 {
@@ -83,16 +88,22 @@ In `settings.json` im State-Ordner. Zugangsdaten bleiben in `.env`, später even
 
 Ist für ein MOCO-Projekt kein Connector eingetragen, ändert sich am Ablauf nichts.
 
-### 3. Generische Zusatzfelder im Formular
+### 4. Zusatzfelder im Formular (umgesetzt)
 
-Wählt man ein Projekt mit Connector, rendert das Formular dessen Felder aus `entry_fields`. Auswahllisten
-kommen über einen generischen Endpunkt, z.B. `GET /api/connectors/<id>/options?field=…`. Pro Projekt merkt
-sich Synk die zuletzt gewählte Phase bzw. den Favoriten. So muss die Oberfläche nicht für jedes neue System
-umgebaut werden.
+Die App rendert die Felder pro Buchung aus der Deklaration der Connectors (`/api/status`), das Terminal-Tool
+fragt sie danach ab. Nachschlagen und Auswahllisten laufen über generische Endpunkte:
 
-### 4. Lokales Verknüpfungs-Protokoll
+- `GET /api/connectors/check?connector=…&field=…&value=…`
+- `GET /api/connectors/options?connector=…&field=…&project_id=…`
 
-Eine SQLite-Datei im State-Ordner:
+Im Terminal ist jede Connector-ID ein Schritt in `QUESTION_ORDER` (z.B. `jira`). Connectors, die dort nicht
+stehen, werden nach dem Task gefragt.
+
+Noch offen: Pro Projekt die zuletzt gewählte Phase bzw. den Favoriten vorschlagen.
+
+### 5. Lokales Verknüpfungs-Protokoll (geplant)
+
+Kommt mit dem ersten Connector, der es braucht (Vertec). Eine SQLite-Datei im State-Ordner:
 
 | Spalte | Inhalt |
 | --- | --- |
@@ -106,35 +117,52 @@ Eine SQLite-Datei im State-Ordner:
 
 Darauf bauen auf:
 
-- Ändern und Löschen übertragen sich korrekt auf die externen Systeme.
+- Ändern und Löschen übertragen sich auch dort korrekt, wo die Werte nicht in der MOCO-Beschreibung stehen.
 - Die Timeline kann pro Eintrag ein Kennzeichen zeigen („✓ Vertec“, „⚠ SBB fehlgeschlagen“).
 - Fehlgeschlagene Buchungen lassen sich mit „Erneut senden“ wiederholen.
 
-### 5. Verhalten bei Fehlern
+Heute liest der Kern die Verknüpfungen nur aus der MOCO-Beschreibung (`describe_activity`, `previous_entry` in
+`logic.py`). Das Protokoll ergänzt diese Quelle, ohne die Schnittstelle der Connectors zu ändern: Sie bekommen
+die vorherigen Werte weiterhin als `previous_values`.
 
-Wie heute bei Jira: Zuerst wird in MOCO gebucht, danach in jedem Connector unabhängig. Schlägt ein Connector
-fehl, wird der MOCO-Eintrag nicht zurückgenommen. Es gibt eine Warnung, und die Buchung bleibt im Protokoll
-als `failed` stehen, bis sie erneut gesendet wird.
+### 6. Verhalten bei Fehlern (umgesetzt)
+
+Zuerst wird in MOCO gebucht, danach in jedem Connector unabhängig. Was ein Connector meldet oder an Fehlern
+durchlässt, wird zur Warnung; der MOCO-Eintrag wird nie zurückgenommen, und die übrigen Connectors laufen
+weiter. Ist ein verknüpfter Connector nicht eingerichtet, sagt eine Warnung, dass der Eintrag dort von Hand
+zu prüfen ist. Mit dem Protokoll bleibt eine fehlgeschlagene Buchung zusätzlich als `failed` stehen, bis sie
+erneut gesendet wird.
 
 ## Abgrenzung
 
 - **Keine Plugins von Dritten, die dynamisch nachgeladen werden.** Connectors halten Zugangsdaten zu
-  Kundensystemen. Jeder Connector liegt deshalb geprüft im Repo.
-- **Jira wird vorerst nicht umgebaut.** Jira funktioniert anders (Ticket pro Buchung, nicht pro Projekt, Key in
-  der Beschreibung). Sobald Vertec und SBB die Schnittstelle bestätigt haben, kann Jira als dritter Connector
-  nachgezogen werden.
-- **Zuerst nur in der App.** Die CLI kann später über `QUESTION_ORDER` angebunden werden.
+  Kundensystemen. Jeder Connector liegt deshalb geprüft im Repo und ist in `CONNECTORS` fest eingetragen.
+- **Jira ist bereits umgebaut**, obwohl es anders funktioniert als Vertec und SBB (Ticket pro Buchung statt
+  pro Projekt, Key in der Beschreibung). Es dient als Vorlage und hat die Schnittstelle an einem echten System
+  erprobt. Was Jira nicht braucht (Protokoll, Auswahlfelder, Zuordnung pro Projekt), ist bewusst noch nicht
+  gebaut.
+- **Terminal und App sind beide angebunden.** Beide erzeugen ihre Felder aus denselben Deklarationen.
+- **Kein Zurückrollen über Systeme hinweg.** Eine Buchung ist nicht transaktional über MOCO und die Connectors.
+  Abweichungen werden als Warnung gemeldet und später über das Protokoll wiederholt, nicht automatisch
+  rückgängig gemacht.
 
 ## Skalierung auf weitere Systeme
 
-Pro neuem System kommen eine Connector-Datei mit Tests und ein Abschnitt in den Einstellungen dazu. Kern,
-Formular und Protokoll bleiben gleich. Die Komplexität liegt im Kern (Synchronisieren, Ändern, Wiederholen);
-Connectors bleiben bewusst einfach.
+Pro neuem System kommen eine Connector-Datei mit Tests und ein Eintrag in `CONNECTORS` dazu. Einstellungs-Panel,
+Felder im Buchungsformular und Fragen im Terminal entstehen aus der Deklaration. Kern, Formulare und Protokoll
+bleiben gleich. Die Komplexität liegt im Kern (Synchronisieren, Ändern, Wiederholen); Connectors bleiben
+bewusst einfach.
 
 ## Offene Fragen
 
-- **SBB-Anmeldung:** Wie meldet sich das bestehende Python-Projekt an? Token oder Basic Auth ist einfach, SSO
-  über Azure AD mit MFA ist das grösste Risiko des Vorhabens.
+- **SBB-Erreichbarkeit:** Die Anmeldung ist geklärt: Das SBB-Projekt nutzt Basic Auth über einen OData-Dienst
+  (`TimeEntrySet`), Schreiben braucht zusätzlich einen CSRF-Token aus derselben Session. Offen ist, ob die
+  `ui_base_url` aus dem Internet erreichbar ist oder nur aus dem SBB-Netz bzw. über VPN.
+- **SBB-Ändern und -Löschen:** Unterstützt der Dienst `PUT`/`DELETE` auf `TimeEntrySet(…)`? Davon hängt ab, ob
+  Synk SBB-Einträge später ändern kann oder nur anlegen. Ebenfalls noch aus dem SBB-Projekt zu lesen: die
+  Felder eines Eintrags (`Entry.payload`) und der Endpunkt für Favoriten.
+- **SBB-Passwort:** Es ist ein persönliches Passwort, kein API-Token. Es sollte im macOS-Schlüsselbund liegen,
+  nicht im Klartext in `.env`. Dafür braucht `SettingField` eine Ablage ausserhalb von `.env`.
 - **Vertec-Zugang:** Erlaubt die ZH.CH-Instanz Zugriffe über die Schnittstelle von aussen, und kann man selbst
   einen Token erzeugen? Das entscheidet der Kunde.
 - **Regeln der Zielsysteme:** Andere Rundung, gesperrte Wochen, nur Tagessummen statt Einzelbuchungen? Das
@@ -142,8 +170,8 @@ Connectors bleiben bewusst einfach.
 - **Das Protokoll ist lokal pro Mac.** Einträge, die direkt in MOCO entstehen oder auf einem anderen Rechner
   gebucht werden, haben keine Verknüpfung. Vertretbar, aber bewusst zu entscheiden.
 
-## Vorgeschlagene Reihenfolge
+## Reihenfolge
 
-1. Verknüpfungs-Protokoll, Connector-Schnittstelle und Vertec (gut dokumentiert)
-2. SBB SAP Fiori, sobald die Anmeldung geklärt ist
-3. Optional: Jira als Connector umbauen
+1. ~~Connector-Schnittstelle, Jira als Connector, Einstellungen aus der Deklaration~~ (umgesetzt)
+2. Verknüpfungs-Protokoll, Auswahlfeld, Zuordnung pro Projekt und Vertec
+3. SBB SAP Fiori, sobald Erreichbarkeit und Ändern/Löschen geklärt sind
