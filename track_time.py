@@ -8,8 +8,6 @@ from datetime import date, datetime, timedelta
 
 # --- Rich and other library imports ---
 import requests
-from requests.auth import HTTPBasicAuth
-from jira import JIRA, JIRAError
 from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
@@ -17,6 +15,7 @@ from rich.prompt import Prompt, Confirm
 from rich.text import Text
 from rich.table import Table
 
+import connectors
 from logic import TimeTracker, SynkError, parse_and_validate_time_input, parse_work_date_input, MAX_DAYS_BACK, format_hours, split_planned_projects, over_plan_hours
 
 # --- WORKFLOW STEP FUNCTIONS ---
@@ -169,61 +168,86 @@ def ask_for_task(console, tasks_display, default_task):
         except ValueError:
             console.print("  [red]Invalid input. Please enter a number.[/red]")
 
-def ask_for_jira(console, tracker):
-    """Handles the JIRA ticket selection workflow."""
-    while True:
-        jira_id_input = Prompt.ask("\n▶️ [bold]JIRA ticket?[/bold] (e.g., PROJ-123, '?' for list, empty to skip)")
-        
-        if not jira_id_input:
-            return None, None, None
-        if jira_id_input == '?':
-            with console.status("[yellow]Fetching recent JIRA tickets...[/yellow]"):
-                all_recent_issues = tracker.search_recent_jira_issues()
-            
-            if not all_recent_issues:
-                console.print("  [yellow]No recent or in-progress tickets found across all instances.[/yellow]")
-                continue
+def ask_for_connector_field(console, connector, field, project=None):
+    """
+    Asks for one value a connector needs (e.g. a JIRA ticket). '?' lists values to pick from, if the
+    connector has some; a value the connector can check is looked up and confirmed. Returns the value or ''.
+    """
+    hints = [f"e.g., {field.placeholder}"] if field.placeholder else []
+    if field.has_options:
+        hints.append("'?' for list")
+    if field.optional:
+        hints.append("empty to skip")
+    question = f"\n▶️ [bold]{field.label}?[/bold]" + (f" ({', '.join(hints)})" if hints else "")
 
-            console.print("  [bold]Select a recent ticket:[/bold]")
-            for i, issue in enumerate(all_recent_issues):
-                console.print(f"    [magenta][{i+1:>2}][/magenta] ({issue['instance_name']}) {issue['key']}: {issue['fields']['summary']}")
-            
+    while True:
+        value = Prompt.ask(question).strip()
+        if field.uppercase:
+            value = value.upper()
+
+        if not value:
+            if field.optional:
+                return ""
+            console.print(f"  [red]{field.label} is required.[/red]")
+            continue
+
+        if value == '?' and field.has_options:
+            with console.status(f"[yellow]Fetching {field.options_label.lower()} values...[/yellow]"):
+                options = connector.options(field.name, project)
+            if not options:
+                console.print(f"  [yellow]{field.options_empty}[/yellow]")
+                continue
+            console.print("  [bold]Select one:[/bold]")
+            for i, option in enumerate(options):
+                group = f"({option.group}) " if option.group else ""
+                console.print(f"    [magenta][{i+1:>2}][/magenta] {group}{option.value}: {option.label}")
             while True:
                 try:
-                    choice = int(Prompt.ask("  [bold]Ticket number[/bold] (or 0 to go back)"))
-                    if choice == 0:
-                        break
-                    if 1 <= choice <= len(all_recent_issues):
-                        selected_issue_data = all_recent_issues[choice - 1]
-                        jira_id = selected_issue_data['key']
-                        jira_client = tracker.config['jira_instances'][selected_issue_data['instance_name']]['client']
-                        return jira_client.issue(jira_id), jira_id, jira_client
-                    else:
-                        console.print("  [red]Choice out of range.[/red]")
+                    choice = int(Prompt.ask("  [bold]Number[/bold] (or 0 to go back)"))
                 except ValueError:
                     console.print("  [red]Please enter a number.[/red]")
-            
-            if 'jira_id' not in locals():
-                continue
+                    continue
+                if choice == 0:
+                    break
+                if 1 <= choice <= len(options):
+                    return options[choice - 1].value
+                console.print("  [red]Choice out of range.[/red]")
+            continue
+
+        if field.pattern and not re.match(field.pattern, value):
+            console.print(f"  [red]{field.pattern_hint or 'Invalid format.'}[/red]")
+            continue
+        if not field.checkable:
+            return value
 
         try:
-            with console.status(f"[yellow]Verifying {jira_id_input.upper()}...[/yellow]"):
-                verified_data = tracker.verify_jira_ticket(jira_id_input)
+            with console.status(f"[yellow]Verifying {value}...[/yellow]"):
+                checked = connector.check(field.name, value)
         except SynkError as e:
             console.print(f"  ❌ [red]{e}[/red]")
             continue
+        console.print(f"  ✅ [green]Found:[/green] {checked.label}")
+        if Confirm.ask(f"Is this the right {field.label}?", default=True):
+            return checked.value
+        console.print("  [yellow]Please enter it again.[/yellow]")
 
-        if verified_data:
-            jira_issue, jira_id, jira_client, summary = verified_data
-            console.print(f"  ✅ [green]Found:[/green] {summary}")
-            
-            if Confirm.ask("Is this the correct ticket?", default=True):
-                return jira_issue, jira_id, jira_client
-            else:
-                console.print("  [yellow]Please enter the ticket ID again.[/yellow]")
-                continue
-        else:
-            console.print(f"  ❌ [red]JIRA ticket '{jira_id_input.upper()}' not found.[/red]")
+
+def ask_for_connector(console, connector, project=None):
+    """Asks for a connector's values for an entry. Returns them, or None if the entry isn't mirrored there."""
+    values = {}
+    for field in connector.fields(project):
+        value = ask_for_connector_field(console, connector, field, project)
+        if value:
+            values[field.name] = value
+    return values or None
+
+
+def question_steps(question_order, connector_list):
+    """QUESTION_ORDER with every connector that isn't named there asked right after the task."""
+    order = [step.strip() for step in question_order if step.strip()]
+    missing = [c.id for c in connector_list if c.id not in order]
+    at = order.index("task") + 1 if "task" in order else len(order)
+    return order[:at] + missing + order[at:]
 
 def ask_for_comment(console):
     return Prompt.ask("\n▶️ [bold]Anything to add (comment)?[/bold]")
@@ -288,7 +312,7 @@ def setup_clients(console, is_preview=False):
         "task_filter_regex": os.getenv("TASK_FILTER_REGEX"),
         "hide_unplanned_projects": env_flag("HIDE_UNPLANNED_PROJECTS", default=True),
         "warn_over_plan": env_flag("WARN_OVER_PLAN", default=True),
-        "jira_instances": {},
+        "connectors": [],
     }
 
     if not all([config["moco_subdomain"], config["moco_api_key"]]):
@@ -333,7 +357,7 @@ def setup_clients(console, is_preview=False):
 
         console.print("✅ [green]Configuration is valid.[/green]")
 
-    # Verify Moco and JIRA connection(s)
+    # Verify Moco and the connectors' connections (JIRA, ...)
     status_context = console.status("[yellow]Connecting to services...[/yellow]") if not is_preview else open(os.devnull, 'w')
     with status_context:
         try:
@@ -347,35 +371,14 @@ def setup_clients(console, is_preview=False):
         except (requests.exceptions.RequestException, KeyError) as e:
             raise SynkError(f"Moco connection failed: {e}") from e
 
-        jira_instance_names = [name.strip() for name in os.getenv("JIRA_INSTANCES", "").split(',') if name.strip()]
-        if not jira_instance_names and not is_preview:
+        config["connectors"] = connectors.from_env(os.environ)
+        if not config["connectors"] and not is_preview:
             console.print("[yellow]No JIRA instances configured. JIRA features will be disabled.[/yellow]")
-        
-        for name in jira_instance_names:
-            key_prefix = f"JIRA_{name.upper()}_"
-            server = os.getenv(f"{key_prefix}SERVER")
-            email = os.getenv(f"{key_prefix}USER_EMAIL")
-            token = os.getenv(f"{key_prefix}API_TOKEN")
-            keys = [key.strip().upper() for key in os.getenv(f"{key_prefix}PROJECT_KEYS", "").split(',')]
-
-            if not all([server, email, token, keys]):
-                raise SynkError(f"Missing configuration for JIRA instance '{name}'. Check your .env file.")
-            
-            try:
-                client = JIRA(server=server, basic_auth=(email, token))
-                client.myself()
-                config["jira_instances"][name] = {
-                    "name": name,
-                    "server": server,
-                    "auth": HTTPBasicAuth(email, token),
-                    "client": client,
-                    "keys": keys
-                }
+        for connector in config["connectors"]:
+            for message in connector.connect():
                 if not is_preview:
-                    console.print(f"✅ [green]JIRA connection successful for '{name}'.[/green]")
-            except JIRAError as e:
-                raise SynkError(f"JIRA connection failed for '{name}': {e.text}") from e
-            
+                    console.print(f"✅ [green]{message}[/green]")
+
     config["moco_session"] = requests.Session()
     config["moco_session"].headers.update({'Authorization': f'Bearer {config["moco_api_key"]}', 'Content-Type': 'application/json'})
 
@@ -463,7 +466,8 @@ def main_loop(console: Console, config):
             assigned_projects, default_project = hide_unplanned_projects(console, tracker, work_date, all_projects, all_default)
 
         day_hours = {}
-        for step in config["question_order"]:
+        entry_data["links"] = {}
+        for step in question_steps(config["question_order"], tracker.connectors):
             if step == "project":
                 day_hours = fetch_day_hours(console, tracker, work_date, daily_entries)
                 entry_data["selected_project"] = ask_for_project(console, assigned_projects, default_project, day_hours, day_label,
@@ -472,11 +476,13 @@ def main_loop(console: Console, config):
                 if "selected_project" not in entry_data: console.print("[red]Error: Project must be selected before task.[/red]"); break
                 tasks, default_task = tracker.get_task_choices(entry_data["selected_project"])
                 entry_data["selected_task"] = ask_for_task(console, tasks, default_task)
-            elif step == "jira":
-                if config["jira_instances"]:
-                    entry_data["jira_issue"], entry_data["jira_id"], entry_data["jira_client"] = ask_for_jira(console, tracker)
-                else: # Skip if no JIRA instances are configured
-                    entry_data["jira_issue"], entry_data["jira_id"], entry_data["jira_client"] = None, None, None
+            elif tracker.connector(step):  # e.g. "jira"; skipped if that connector isn't configured
+                connector = tracker.connector(step)
+                project = entry_data.get("selected_project")
+                if project is None or connector.applies_to(project):
+                    values = ask_for_connector(console, connector, project)
+                    if values:
+                        entry_data["links"][connector.id] = values
             elif step == "comment":
                 entry_data["comment"] = ask_for_comment(console)
             elif step == "time":
@@ -502,16 +508,19 @@ def main_loop(console: Console, config):
                 start_time, end_time, duration = ask_for_time(console, tracker, last_activity, project=selected_project)
                 entry_data.update({"start_time": start_time, "end_time": end_time, "duration_hours": duration})
 
-        start_time_hhmm = entry_data.get('start_time', 'N/A').replace(':', '')
-        end_time_hhmm = entry_data.get('end_time', 'N/A').replace(':', '')
-        time_part = f"({start_time_hhmm}-{end_time_hhmm})"
-        desc_parts = [part for part in [entry_data.get('jira_id'), entry_data.get('comment'), time_part] if part]
-        description = " ".join(desc_parts)
+        # A connector asked before the project may not apply to the project picked afterwards.
+        entry_data["links"] = {cid: values for cid, values in entry_data["links"].items()
+                               if tracker.connector(cid).applies_to(entry_data.get("selected_project"))}
+        description, _ = tracker.entry_description(entry_data)
 
         summary_text = Text()
         summary_text.append(f"Project:    {entry_data['selected_project'].get('customer',{}).get('name', 'N/A')} / {entry_data['selected_project']['name']}\n", style="white")
         summary_text.append(f"Task:       {entry_data['selected_task']['display_name']}\n", style="white")
-        if entry_data.get('jira_id'): summary_text.append(f"JIRA Ticket: {entry_data['jira_id']}\n", style="white")
+        for connector_id, values in entry_data["links"].items():
+            connector = tracker.connector(connector_id)
+            for field in connector.fields(entry_data['selected_project']):
+                if values.get(field.name):
+                    summary_text.append(f"{field.label}: {values[field.name]}\n", style="white")
         summary_text.append(f"Time:       {entry_data.get('start_time', 'N/A')} - {entry_data.get('end_time', 'N/A')} ({entry_data.get('duration_hours', 0):.2f} hours)\n", style="yellow")
         summary_text.append(f"Description: {description}", style="white")
         
@@ -523,10 +532,12 @@ def main_loop(console: Console, config):
 
         if Confirm.ask("\n[bold]💾 Save this entry?[/bold]", default=True):
             with console.status("[yellow]Saving...[/yellow]"):
-                tracker.save_entry(work_date, entry_data)
-                console.print("✅ [green]Entry saved to Moco.[/green]")
-                if entry_data.get("jira_id"):
-                    console.print("✅ [green]Worklog added to JIRA.[/green]")
+                result = tracker.save_entry(work_date, entry_data)
+            console.print("✅ [green]Entry saved to Moco.[/green]")
+            for note in result["notes"]:
+                console.print(f"✅ [green]{note}.[/green]")
+            for warning in result["warnings"]:
+                console.print(f"⚠️  [yellow]{warning}[/yellow]")
         else:
             console.print(" Canceled.")
 

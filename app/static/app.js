@@ -8,7 +8,6 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 const TOKEN = new URLSearchParams(location.search).get('token') || '';
-const JIRA_KEY = /^[A-Za-z][A-Za-z0-9]+-\d+$/;
 // Must have ProjectColors.PALETTE_SIZE (service.py) entries: the server hands out the index.
 const PALETTE = ['#2f80d1', '#2e9d4d', '#e0662f', '#c03f8f', '#7a4fd0', '#0f9d8a', '#d14545', '#c99a06', '#5b5bd6', '#8a6d1d', '#3b8a9e', '#56708a'];
 
@@ -19,12 +18,14 @@ const state = {
   day: null,
   week: null,
   projects: null,
-  jiraVerified: null,
-  jiraRecent: null,
+  checked: {},        // connector fields: key ("jira.jira_key") -> { value, label } once the value was looked up
+  options: {},        // connector fields: key@project -> values to pick from (e.g. recent JIRA tickets)
+  fieldsSig: null,    // which connector fields the form shows, to re-render them only when that changes
+  connectorSettings: null,  // settings view: each connector's form and values, as /api/settings gave them
   preview: null,
   startAuto: true,
   saving: false,
-  seq: { day: 0, week: 0, projects: 0, preview: 0, jira: 0 },
+  seq: { day: 0, week: 0, projects: 0, preview: 0, fields: {} },
   reminder: null,
   filter: null,       // day view: { key, project, customer, color } to show one project only
   showAllProjects: false,  // entry form: also list projects hidden because they aren't planned this week
@@ -55,9 +56,12 @@ function colorFor(entry) {
   return PALETTE[h % PALETTE.length];
 }
 function trunc(s, n) { s = String(s || ''); return s.length > n ? `${s.slice(0, n - 1)}…` : s; }
-/** An entry's description without its leading JIRA key: what the form's Comment field holds. */
-function entryComment(e) {
-  return e.jira_key ? e.description.replace(new RegExp(`^${e.jira_key}\\s*`, 'i'), '') : e.description;
+/** An entry's links (e.g. its JIRA ticket) as { connectorId: values }, the shape the form and the API use. */
+function entryLinks(e) {
+  return Object.fromEntries((e.links || []).map(l => [l.connector, l.values]));
+}
+function linkChips(e) {
+  return (e.links || []).map(l => `<span class="link-chip" title="${esc(l.name)}">${esc(l.label)}</span>`).join('');
 }
 function projectKey(e) { return e.project_id != null ? String(e.project_id) : `name:${e.project}`; }
 /** Sums hours per project, largest first. `days` is a list of entry lists (one per day). */
@@ -205,14 +209,16 @@ function renderConn() {
   if (!st || st.connecting) { pill.classList.add('busy'); label = 'Connecting…'; }
   else if (st.connected) {
     pill.classList.add('ok');
-    const jira = st.jira_instances.length;
-    label = `Moco${jira ? ` · ${jira} JIRA` : ''}`;
+    const cs = st.connectors || [];
+    label = `Moco${cs.map(c => ` · ${c.summary}`).join('')}`;
     const who = st.user && st.user.firstname ? `${st.user.firstname} ${st.user.lastname || ''}`.trim() : 'you';
     pill.title = `Connected to ${st.moco_subdomain}.mocoapp.com as ${who}` +
-      (jira ? `\nJIRA: ${st.jira_instances.join(', ')}` : '') + '\nClick to reconnect';
+      cs.map(c => `\n${c.detail}`).join('') + '\nClick to reconnect';
   } else { pill.classList.add('bad'); label = 'Not connected'; pill.title = st.error || ''; }
   $('.label', pill).textContent = label;
   renderRulesHint();
+  const sig = JSON.stringify(((st && st.connectors) || []).map(c => [c.id, c.fields]));
+  if (sig !== state.fieldsSig) { state.fieldsSig = sig; renderConnectorFields(); }
 }
 
 async function pollStatus() {
@@ -453,7 +459,7 @@ function renderDay() {
     const time = e.start
       ? `${e.start}<br><span class="to">${e.end}</span>`
       : '<span class="to">no time</span>';
-    const desc = entryComment(e);
+    const desc = e.comment;
     const editing = state.editing && state.editing.entry.id === e.id;
     const cls = `entry${e.locked ? '' : ' can-edit'}${editing ? ' editing' : ''}`;
     const tip = e.locked ? `Can't be changed: ${e.locked}` : 'Click to change or delete';
@@ -465,7 +471,7 @@ function renderDay() {
       <div class="e-main">
         <div class="e-title"><span class="e-project">${esc(e.project)}</span>${e.customer ? `<span class="e-customer">${esc(e.customer)}</span>` : ''}
           ${overlap ? '<span class="overlap-flag" title="Overlaps the previous entry">⚠ overlap</span>' : ''}</div>
-        <div class="e-desc">${e.jira_key ? `<span class="jira-chip">${esc(e.jira_key)}</span>` : ''}${esc(desc) || '<span class="muted">No description</span>'}</div>
+        <div class="e-desc">${linkChips(e)}${esc(desc) || (e.links && e.links.length ? '' : '<span class="muted">No description</span>')}</div>
       </div>
       <div class="e-meta"><span class="e-hours">${fmtHours(e.hours)}</span><span class="e-task${e.billable === false ? ' nonbill' : ''}">${esc(e.task)}</span>${action}</div>
     </li>`);
@@ -583,72 +589,233 @@ function renderTasks(preferDefault = false) {
   sel.innerHTML = project.tasks.map(t => `<option value="${t.id}">${esc(t.name)}${t.id === project.default_task_id ? ' ★' : ''}</option>`).join('');
   const ids = project.tasks.map(t => String(t.id));
   sel.value = ids.includes(previous) ? previous : String(project.default_task_id ?? (project.tasks[0] || {}).id ?? '');
+  applyProjectConnectors();
 }
 
-/* ---------------- JIRA ---------------- */
+/* ---------------- connectors (JIRA, …) ---------------- */
+// Each connector the server reports (state.status.connectors) asks for its own fields per entry; the form
+// renders them from their descriptions. Values travel as links: { connectorId: { fieldName: value } }.
 
-function setJiraStatus(kind, text) {
-  const el = $('#jira-status');
-  el.className = `hint ${kind || ''}`;
-  el.textContent = text || '';
+function connectorFields() {
+  const cs = (state.status && state.status.connectors) || [];
+  return cs.flatMap(c => c.fields.map(f => ({ connector: c, field: f, key: `${c.id}.${f.name}` })));
 }
 
-async function verifyJira() {
-  const input = $('#f-jira');
-  const key = input.value.trim().toUpperCase();
+function fieldParts(key) {
+  const box = $$('#connector-fields [data-cfield]').find(b => b.dataset.cfield === key);
+  if (!box) return null;
+  const def = connectorFields().find(d => d.key === key);
+  return def && { ...def, box, input: $('input', box), hint: $('.hint', box), menu: $('.menu', box), btn: $('.c-options', box) };
+}
+
+function renderConnectorFields() {
+  const keep = readLinks(true);
+  $('#connector-fields').innerHTML = connectorFields().map(({ connector: c, field: f, key }) => {
+    const id = `f-c-${c.id}-${f.name}`;
+    return `<div class="field c-field" data-cfield="${esc(key)}">
+      <label for="${id}">${esc(f.label)}${f.optional ? ' <span class="optional">optional</span>' : ''}</label>
+      <div class="input-row">
+        <input id="${id}" placeholder="${esc(f.placeholder)}" spellcheck="false" autocomplete="off"${f.uppercase ? ' autocapitalize="characters"' : ''}>
+        ${f.has_options ? `<button type="button" class="btn ghost c-options" aria-haspopup="listbox" aria-controls="${id}-menu" aria-expanded="false">${esc(f.options_label)}</button>` : ''}
+      </div>
+      <div class="hint"></div>
+      ${f.has_options ? `<div class="menu hidden" id="${id}-menu" role="listbox"></div>` : ''}
+    </div>`;
+  }).join('');
+  writeLinks(keep);
+}
+
+/** Shows only the connectors that mirror entries of the chosen project. */
+function applyProjectConnectors() {
+  const project = state.projects && currentProject();
+  for (const { connector, key } of connectorFields()) {
+    const parts = fieldParts(key);
+    if (parts) parts.box.hidden = !!(project && project.connectors && !project.connectors.includes(connector.id));
+  }
+}
+
+/** The values in the connector fields; hidden ones only with all = true. */
+function readLinks(all = false) {
+  const links = {};
+  for (const { connector, field, key } of connectorFields()) {
+    const parts = fieldParts(key);
+    if (!parts || (parts.box.hidden && !all)) continue;
+    let value = parts.input.value.trim();
+    if (field.uppercase) value = value.toUpperCase();
+    if (value) (links[connector.id] = links[connector.id] || {})[field.name] = value;
+  }
+  return links;
+}
+
+function writeLinks(links) {
+  for (const { connector, field, key } of connectorFields()) {
+    const parts = fieldParts(key);
+    if (!parts) continue;
+    parts.input.value = ((links || {})[connector.id] || {})[field.name] || '';
+    resetField(key);
+    toggleOptions(key, false);
+  }
+  applyProjectConnectors();
+}
+
+function setFieldHint(key, kind, text) {
+  const parts = fieldParts(key);
+  if (!parts) return;
+  parts.hint.className = `hint ${kind || ''}`;
+  parts.hint.textContent = text || '';
+}
+
+function resetField(key) {
+  delete state.checked[key];
+  const parts = fieldParts(key);
+  if (parts) parts.input.classList.remove('invalid');
+  setFieldHint(key, '', '');
+}
+
+/** Looks a field's value up (e.g. a JIRA ticket's summary). Returns { value, label }, or null if it isn't valid. */
+async function checkField(key) {
+  const parts = fieldParts(key);
+  if (!parts || parts.box.hidden) return null;
+  const { connector, field, input } = parts;
+  let value = input.value.trim();
+  if (field.uppercase) value = value.toUpperCase();
   input.classList.remove('invalid');
-  if (!key) { state.jiraVerified = null; setJiraStatus('', ''); return null; }
-  if (state.jiraVerified && state.jiraVerified.key === key) return state.jiraVerified;
-  if (!JIRA_KEY.test(key)) { setJiraStatus('bad', 'Use the format PROJ-123.'); return null; }
-  const seq = ++state.seq.jira;
-  setJiraStatus('busy', `Checking ${key}…`);
+  if (!value) { resetField(key); return null; }
+  if (!field.checkable) return { value };
+  if (state.checked[key] && state.checked[key].value === value) return state.checked[key];
+  if (field.pattern && !new RegExp(field.pattern).test(value)) {
+    setFieldHint(key, 'bad', field.pattern_hint || 'Invalid format.');
+    return null;
+  }
+  const seq = state.seq.fields[key] = (state.seq.fields[key] || 0) + 1;
+  setFieldHint(key, 'busy', `Checking ${value}…`);
   try {
-    const res = await api(`/api/jira/verify?key=${encodeURIComponent(key)}`);
-    if (seq !== state.seq.jira) return null;
-    state.jiraVerified = res;
-    setJiraStatus('ok', `✓ ${res.summary}`);
+    const q = new URLSearchParams({ connector: connector.id, field: field.name, value });
+    const res = await api(`/api/connectors/check?${q}`);
+    if (seq !== state.seq.fields[key]) return null;
+    state.checked[key] = res;
+    setFieldHint(key, 'ok', `✓ ${res.label}`);
     schedulePreview();
     return res;
   } catch (e) {
-    if (seq !== state.seq.jira) return null;
-    state.jiraVerified = null;
+    if (seq !== state.seq.fields[key]) return null;
+    delete state.checked[key];
     input.classList.add('invalid');
-    setJiraStatus('bad', e.message);
+    setFieldHint(key, 'bad', e.message);
     return null;
   }
 }
 
-async function toggleJiraMenu(force) {
-  const menu = $('#jira-menu');
+/** Checks every filled, shown field that can be checked; returns false if one isn't valid (and focuses it). */
+async function checkFields() {
+  for (const { field, key } of connectorFields()) {
+    const parts = fieldParts(key);
+    if (!parts || parts.box.hidden) continue;
+    if (!parts.input.value.trim()) {
+      if (!field.optional) { parts.input.focus(); toast(`${field.label} is required.`, 'error'); return false; }
+      continue;
+    }
+    if (field.checkable && !(await checkField(key))) { parts.input.focus(); return false; }
+  }
+  return true;
+}
+
+function closeOptionMenus() {
+  for (const { key } of connectorFields()) toggleOptions(key, false);
+}
+
+function anyOptionMenuOpen() {
+  return $$('#connector-fields .menu').some(m => !m.classList.contains('hidden'));
+}
+
+async function toggleOptions(key, force) {
+  const parts = fieldParts(key);
+  if (!parts || !parts.menu) return;
+  const { connector, field, menu, btn } = parts;
   const open = force !== undefined ? force : menu.classList.contains('hidden');
   menu.classList.toggle('hidden', !open);
-  $('#jira-recent-btn').setAttribute('aria-expanded', String(open));
+  btn.setAttribute('aria-expanded', String(open));
   if (!open) return;
-  if (!state.jiraRecent) {
-    menu.innerHTML = '<div class="m-empty">Loading your recent tickets…</div>';
+  const pid = $('#f-project').value || '';
+  const cacheKey = `${key}@${pid}`;
+  if (!state.options[cacheKey]) {
+    menu.innerHTML = '<div class="m-empty">Loading…</div>';
     try {
-      state.jiraRecent = (await api('/api/jira/recent')).issues;
+      const q = new URLSearchParams({ connector: connector.id, field: field.name, project_id: pid, date: state.date });
+      state.options[cacheKey] = (await api(`/api/connectors/options?${q}`)).options;
     } catch (e) {
       menu.innerHTML = `<div class="m-empty">${esc(e.message)}</div>`;
       return;
     }
   }
-  if (!state.jiraRecent.length) {
-    menu.innerHTML = '<div class="m-empty">No in-progress or recently updated tickets assigned to you.</div>';
-    return;
-  }
-  menu.innerHTML = state.jiraRecent.map((i, idx) => `<button type="button" data-idx="${idx}">
-    <span class="m-inst">${esc(i.instance)}</span><span class="m-key">${esc(i.key)}</span>${esc(i.summary)}</button>`).join('');
+  const options = state.options[cacheKey];
+  menu.dataset.cache = cacheKey;
+  if (!options.length) { menu.innerHTML = `<div class="m-empty">${esc(field.options_empty)}</div>`; return; }
+  menu.innerHTML = options.map((o, idx) => `<button type="button" data-idx="${idx}">
+    ${o.group ? `<span class="m-inst">${esc(o.group)}</span>` : ''}<span class="m-key">${esc(o.value)}</span>${esc(o.label)}</button>`).join('');
 }
 
-function pickJira(issue) {
-  $('#f-jira').value = issue.key;
-  $('#f-jira').classList.remove('invalid');
-  state.jiraVerified = { key: issue.key, summary: issue.summary };
-  setJiraStatus('ok', `✓ ${issue.summary}`);
-  toggleJiraMenu(false);
+function pickOption(key, option) {
+  const parts = fieldParts(key);
+  if (!parts) return;
+  parts.input.value = option.value;
+  resetField(key);
+  state.checked[key] = { value: option.value, label: option.label };
+  setFieldHint(key, 'ok', `✓ ${option.label}`);
+  toggleOptions(key, false);
   schedulePreview();
   $('#f-comment').focus();
+}
+
+function wireConnectorFields() {
+  const host = $('#connector-fields');
+  const soon = new Map();  // a debounced check per field
+  const keyOf = el => { const box = el.closest('[data-cfield]'); return box && box.dataset.cfield; };
+  host.addEventListener('input', e => {
+    const key = keyOf(e.target);
+    if (!key) return;
+    resetField(key);
+    if (!soon.has(key)) {
+      soon.set(key, debounce(() => {
+        const parts = fieldParts(key);
+        const v = parts && parts.input.value.trim();
+        if (v && (!parts.field.pattern || new RegExp(parts.field.pattern).test(v))) checkField(key);
+      }, 650));
+    }
+    soon.get(key)();
+    schedulePreview();
+  });
+  host.addEventListener('focusout', e => {
+    const key = keyOf(e.target);
+    const parts = key && e.target.tagName === 'INPUT' && fieldParts(key);
+    if (!parts) return;
+    parts.input.value = parts.field.uppercase ? parts.input.value.trim().toUpperCase() : parts.input.value.trim();
+    if (parts.input.value) checkField(key);
+  });
+  host.addEventListener('keydown', e => {
+    const key = keyOf(e.target);
+    const parts = key && fieldParts(key);
+    if (!parts || e.target.tagName !== 'INPUT') return;
+    if (e.key === '?' && parts.menu) { e.preventDefault(); toggleOptions(key, true); }
+    if (e.key === 'Escape' && parts.menu && !parts.menu.classList.contains('hidden')) {
+      toggleOptions(key, false);
+      e.stopPropagation();  // only close the menu, don't also cancel editing
+    }
+  });
+  host.addEventListener('click', e => {
+    const key = keyOf(e.target);
+    if (!key) return;
+    if (e.target.closest('.c-options')) { toggleOptions(key); return; }
+    const b = e.target.closest('.menu button[data-idx]');
+    if (b) {
+      const menu = b.closest('.menu');
+      pickOption(key, state.options[menu.dataset.cache][Number(b.dataset.idx)]);
+    }
+  });
+  document.addEventListener('click', e => {
+    const key = keyOf(e.target);
+    for (const d of connectorFields()) if (d.key !== key) toggleOptions(d.key, false);
+  });
 }
 
 /* ---------------- time & preview ---------------- */
@@ -692,7 +859,7 @@ async function runPreview() {
       body: {
         start, end, date: state.date,
         project_id: $('#f-project').value || null,
-        jira_key: $('#f-jira').value.trim(),
+        links: readLinks(),
         comment: $('#f-comment').value,
       },
     });
@@ -772,7 +939,7 @@ function formBody() {
     date: state.date,
     project_id: $('#f-project').value,
     task_id: $('#f-task').value,
-    jira_key: $('#f-jira').value.trim().toUpperCase(),
+    links: readLinks(),
     comment: $('#f-comment').value.trim(),
     start: $('#f-start').value.trim(),
     end: $('#f-end').value.trim(),
@@ -784,7 +951,7 @@ async function formReady(body) {
   if (!body.project_id || !body.task_id) { toast('Pick a project and a task.', 'error'); return false; }
   if (!body.start) { $('#f-start').focus(); toast('When did you start?', 'error'); return false; }
   if (!body.end) { $('#f-end').focus(); toast('When did you finish?', 'error'); return false; }
-  if (body.jira_key && !(await verifyJira())) { $('#f-jira').focus(); return false; }
+  if (!(await checkFields())) return false;
   return true;
 }
 
@@ -806,23 +973,21 @@ async function saveEntry(ev) {
   try {
     const r = await api('/api/entries', { method: 'POST', body });
     forgetWeek();
-    if (r.warning) toast(r.warning, 'warn', 8000);
-    else toast(`Saved ${r.start}–${r.end} to Moco${r.jira_logged ? ' · JIRA worklog added' : ''}`);
-    $('#f-jira').value = '';
+    reportChange(`Saved ${r.start}–${r.end}`, r);
+    writeLinks({});
     $('#f-comment').value = '';
     $('#f-end').value = '';
     $('#f-start').value = r.end;
     state.startAuto = true;
-    state.jiraVerified = null;
-    setJiraStatus('', '');
-    state.jiraRecent = null;
+    state.options = {};
     state.preview = null;
     if (state.filter && state.filter.key !== String(body.project_id)) state.filter = null;
     await loadDay();
     if (before && !dayPlanMet(before) && state.day && state.day.date === body.date && dayPlanMet(state.day)) celebrateDayPlan();
     loadProjects();
     refreshReminder(true);
-    $('#f-jira').focus();
+    const first = $$('#connector-fields .c-field:not([hidden]) input')[0];
+    (first || $('#f-comment')).focus();
   } catch (e) {
     toast(e.message, 'error', 7000);
   } finally {
@@ -837,7 +1002,7 @@ async function saveEntry(ev) {
 function readForm() {
   return {
     chosen: $('#f-project').dataset.chosen || '', project: $('#f-project').value, task: $('#f-task').value,
-    jira: $('#f-jira').value, comment: $('#f-comment').value, start: $('#f-start').value, end: $('#f-end').value,
+    links: readLinks(true), comment: $('#f-comment').value, start: $('#f-start').value, end: $('#f-end').value,
     startAuto: state.startAuto, showAllProjects: state.showAllProjects,
   };
 }
@@ -849,11 +1014,7 @@ function writeForm(f) {
   if (state.projects) renderProjects();
   if ($$('#f-task option').some(o => o.value === String(f.task))) $('#f-task').value = String(f.task);
   $('#f-project').dataset.chosen = f.chosen;
-  $('#f-jira').value = f.jira;
-  $('#f-jira').classList.remove('invalid');
-  state.jiraVerified = null;
-  setJiraStatus('', '');
-  toggleJiraMenu(false);
+  writeLinks(f.links);
   $('#f-comment').value = f.comment;
   $('#f-start').value = f.start;
   $('#f-end').value = f.end;
@@ -885,14 +1046,14 @@ function startEdit(id) {
   state.editing = { entry: e, draft };
   writeForm({
     chosen: String(project.id), project: String(project.id), task: String(e.task_id ?? ''),
-    jira: e.jira_key || '', comment: entryComment(e),
+    links: entryLinks(e), comment: e.comment,
     start: e.start || '', end: e.end || (e.hours ? String(e.hours) : ''),
     startAuto: false, showAllProjects: state.showAllProjects || !!project.hidden,
   });
   if (e.task_id != null && $('#f-task').value !== String(e.task_id)) {
     toast(`The task "${e.task}" isn't available for booking anymore. Pick another task.`, 'warn', 7000);
   }
-  if (e.jira_key) verifyJira();
+  checkFilledFields();
   renderFormMode();
   renderDay();
   schedulePreview();
@@ -906,7 +1067,7 @@ function endEdit() {
   state.editing = null;
   writeForm(ed.draft);
   if (state.startAuto) prefillStart();
-  if ($('#f-jira').value.trim()) verifyJira();
+  checkFilledFields();
   state.preview = null;
   renderFormMode();
   if (state.day && state.day.date === state.date) renderDay();
@@ -920,7 +1081,15 @@ function disarmDelete() {
   btn.textContent = 'Delete entry';
 }
 
-/** Results of a change or delete: a toast with what was done, and any JIRA warning. */
+/** Shows what the connector fields hold, e.g. the summary of the entry's JIRA ticket. */
+function checkFilledFields() {
+  for (const { field, key } of connectorFields()) {
+    const parts = fieldParts(key);
+    if (field.checkable && parts && !parts.box.hidden && parts.input.value.trim()) checkField(key);
+  }
+}
+
+/** Results of a save, change or delete: a toast with what was done, and any connector (e.g. JIRA) warning. */
 function reportChange(done, r) {
   if (r.warning) toast(`${done} in Moco, but: ${r.warning}`, 'warn', 9000);
   else toast([`${done} in Moco`, ...(r.notes || [])].join(' · '));
@@ -929,7 +1098,7 @@ function reportChange(done, r) {
 async function afterChange(dayISO, before) {
   forgetWeek();
   endEdit();
-  state.jiraRecent = null;
+  state.options = {};
   await loadDay();
   if (before && !dayPlanMet(before) && state.day && state.day.date === dayISO && dayPlanMet(state.day)) celebrateDayPlan();
   loadProjects();
@@ -966,7 +1135,8 @@ async function deleteEntry() {
   if (!btn.classList.contains('confirm')) {
     // Deleting can't be undone: ask for a second click.
     btn.classList.add('confirm');
-    btn.textContent = ed.entry.jira_key ? `Delete, with ${ed.entry.jira_key} worklog?` : 'Click again to delete';
+    const undo = (ed.entry.links || []).map(l => l.undo);
+    btn.textContent = undo.length ? `Delete, with ${undo.join(' and ')}?` : 'Click again to delete';
     clearTimeout(disarmDelete.timer);
     disarmDelete.timer = setTimeout(disarmDelete, 4000);
     return;
@@ -1021,8 +1191,8 @@ function weekCellTip(p, d, hours, entries, planned = 0) {
   const MAX = 8;
   const lines = entries.slice(0, MAX).map(e => {
     const when = e.start ? `${e.start}–${e.end}` : `${fmtHours(e.hours)} h`;
-    const desc = e.jira_key ? e.description.replace(new RegExp(`^${e.jira_key}\\s*`, 'i'), '') : e.description;
-    return `${when}  ${e.jira_key ? `${e.jira_key} ` : ''}${trunc(desc, 60)}`;
+    const labels = (e.links || []).map(l => `${l.label} `).join('');
+    return `${when}  ${labels}${trunc(e.comment, 60)}`;
   });
   if (entries.length > MAX) lines.push(`… and ${entries.length - MAX} more`);
   return [head, ...lines].join('\n');
@@ -1097,16 +1267,131 @@ function renderWeek() {
 
 /* ---------------- settings ---------------- */
 
-function addJiraInstance(data = {}) {
-  const node = $('#jira-instance-tpl').content.firstElementChild.cloneNode(true);
-  for (const input of $$('[data-k]', node)) {
-    const k = input.dataset.k;
-    if (k === 'token') input.placeholder = data.token_set ? '•••••••• saved — leave blank to keep' : 'API token';
-    else input.value = data[k] || '';
-    if (k === 'name' && data.name) input.dataset.original = data.name;
+// Each connector declares its settings form (see connectors/base.py: SettingsForm); this renders it.
+// A repeatable form (e.g. JIRA) holds several named items, e.g. one per instance.
+
+const SECRET_SAVED = '•••••••• saved — leave blank to keep';
+
+function settingInput(f, value, idPrefix) {
+  const id = `${idPrefix}-${f.name}`;
+  const type = { secret: 'password', email: 'email', url: 'url' }[f.kind] || 'text';
+  const secret = f.kind === 'secret';
+  const placeholder = secret && value && value[`${f.name}_set`] ? SECRET_SAVED : (f.placeholder || (secret ? f.label : ''));
+  return `<div class="field">
+      <label for="${id}">${esc(f.label)}${f.required ? '' : ' <span class="optional">optional</span>'}</label>
+      <input id="${id}" data-k="${esc(f.name)}" type="${type}" spellcheck="false" autocomplete="off"
+        placeholder="${esc(placeholder)}" value="${secret ? '' : esc((value || {})[f.name] || '')}">
+      ${f.hint ? `<div class="hint">${esc(f.hint)}</div>` : ''}
+    </div>`;
+}
+
+function settingItem(c, item = {}) {
+  const form = c.form;
+  settingItem.n = (settingItem.n || 0) + 1;
+  const uid = `s-${c.id}-${settingItem.n}`;
+  const name = form.repeatable ? `<div class="field">
+      <label for="${uid}-name">Name</label>
+      <input id="${uid}-name" data-k="name" spellcheck="false" placeholder="${esc(form.name_placeholder)}" value="${esc(item.name || '')}">
+    </div>` : '';
+  const drop = form.repeatable ? `<div class="field align-end">
+      <button type="button" class="btn ghost danger" data-drop-item>Remove ${esc(form.item_label)}</button></div>` : '';
+  return `<div class="c-setting-item"><div class="grid-2">${name}${form.fields.map(f => settingInput(f, item, uid)).join('')}${drop}</div></div>`;
+}
+
+function connectorPanel(c, value) {
+  const items = c.form.repeatable
+    ? (value && value.length ? value : [{}]).map(i => settingItem(c, i)).join('')
+    : settingItem(c, value || {});
+  return `<div class="panel" data-connector="${esc(c.id)}">
+      <div class="panel-row">
+        <div>
+          <h2>${esc(c.name)}</h2>
+          ${c.form.description ? `<p class="muted small">${esc(c.form.description)}</p>` : ''}
+        </div>
+        <div class="panel-actions">
+          ${c.form.repeatable ? `<button type="button" class="btn ghost" data-add-item>Add ${esc(c.form.item_label)}</button>` : ''}
+          <button type="button" class="btn ghost danger" data-remove-connector title="Removes ${esc(c.name)} and its saved settings, tokens included, when you save">Remove</button>
+        </div>
+      </div>
+      <div class="c-setting-items">${items}</div>
+    </div>`;
+}
+
+/** Ids of the connectors that have a panel, i.e. are (or will be, once saved) in use. */
+function shownConnectors() {
+  return $$('#connector-panels [data-connector]').map(p => p.dataset.connector);
+}
+
+/** "Add connector": offers the connectors that aren't in use; says which ones will be removed on save. */
+function renderConnectorAdd() {
+  const list = state.connectorSettings || [];
+  const shown = shownConnectors();
+  const available = list.filter(c => !shown.includes(c.id));
+  const removing = list.filter(c => c.configured && !shown.includes(c.id));
+  const host = $('#connector-add');
+  host.hidden = !available.length;
+  host.innerHTML = available.length ? `<div class="panel-row">
+      <div>
+        <h2>Add a connector</h2>
+        <p class="muted small">Book entries in another system as well. Only the connectors you add here are used.</p>
+        ${removing.length ? `<p class="hint bad">${esc(removing.map(c => c.name).join(', '))} will be removed, with its saved settings, when you save.</p>` : ''}
+      </div>
+      <div class="panel-actions">
+        <select id="connector-add-pick" aria-label="Connector to add">${available.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select>
+        <button type="button" class="btn ghost" data-add-connector>Add</button>
+      </div>
+    </div>` : '';
+}
+
+function renderConnectorSettings(list) {
+  state.connectorSettings = list;
+  $('#connector-panels').innerHTML = list.filter(c => c.configured).map(c => connectorPanel(c, c.value)).join('');
+  renderConnectorAdd();
+}
+
+/** What the connector panels hold: { connectorId: [items] (repeatable) or {values} }. Removed ones are left out. */
+function readConnectorSettings() {
+  const out = {};
+  for (const c of state.connectorSettings || []) {
+    const panel = $$('#connector-panels [data-connector]').find(p => p.dataset.connector === c.id);
+    if (!panel) continue;
+    const items = $$('.c-setting-item', panel).map(node => {
+      const o = {};
+      for (const input of $$('[data-k]', node)) o[input.dataset.k] = input.value.trim();
+      return o;
+    });
+    out[c.id] = c.form.repeatable ? items : (items[0] || {});
   }
-  $('[data-remove]', node).addEventListener('click', () => node.remove());
-  $('#jira-instances').appendChild(node);
+  return out;
+}
+
+function wireConnectorSettings() {
+  $('#connector-settings').addEventListener('click', e => {
+    if (e.target.closest('[data-add-connector]')) {
+      const c = state.connectorSettings.find(x => x.id === $('#connector-add-pick').value);
+      if (!c) return;
+      // A connector added back before saving gets its saved settings again.
+      $('#connector-panels').insertAdjacentHTML('beforeend', connectorPanel(c, c.configured ? c.value : null));
+      renderConnectorAdd();
+      const panel = $$('#connector-panels [data-connector]').find(p => p.dataset.connector === c.id);
+      $('input', panel).focus();
+      return;
+    }
+    const panel = e.target.closest('[data-connector]');
+    if (!panel) return;
+    if (e.target.closest('[data-remove-connector]')) {
+      panel.remove();
+      renderConnectorAdd();
+      return;
+    }
+    const drop = e.target.closest('[data-drop-item]');
+    if (drop) { drop.closest('.c-setting-item').remove(); return; }
+    if (e.target.closest('[data-add-item]')) {
+      const c = state.connectorSettings.find(x => x.id === panel.dataset.connector);
+      $('.c-setting-items', panel).insertAdjacentHTML('beforeend', settingItem(c));
+      $('.c-setting-items .c-setting-item:last-child input', panel).focus();
+    }
+  });
 }
 
 async function loadSettings() {
@@ -1116,8 +1401,7 @@ async function loadSettings() {
     $('#s-moco-subdomain').value = s.moco_subdomain;
     $('#s-moco-key').value = '';
     $('#s-moco-key').placeholder = s.moco_api_key_set ? '•••••••• saved — leave blank to keep' : 'Your Moco API key';
-    $('#jira-instances').innerHTML = '';
-    s.jira.forEach(addJiraInstance);
+    renderConnectorSettings(s.connectors || []);
     $('#s-default-task').value = s.default_task_name;
     $('#s-task-filter').value = s.task_filter_regex;
     $('#s-hide-unplanned').checked = !!s.hide_unplanned_projects;
@@ -1136,15 +1420,10 @@ async function loadSettings() {
 
 async function saveSettings(ev) {
   ev.preventDefault();
-  const jira = $$('.jira-instance').map(node => {
-    const o = {};
-    for (const input of $$('[data-k]', node)) o[input.dataset.k] = input.value.trim();
-    return o;
-  });
   const body = {
     moco_subdomain: $('#s-moco-subdomain').value.trim(),
     moco_api_key: $('#s-moco-key').value.trim(),
-    jira,
+    connectors: readConnectorSettings(),
     default_task_name: $('#s-default-task').value.trim(),
     task_filter_regex: $('#s-task-filter').value.trim(),
     hide_unplanned_projects: $('#s-hide-unplanned').checked,
@@ -1163,7 +1442,7 @@ async function saveSettings(ev) {
     const st = await api('/api/settings', { method: 'POST', body });
     state.status = st;
     state.projects = null;
-    state.jiraRecent = null;
+    state.options = {};
     forgetWeek();  // the settings may point at another Moco account
     renderConn();
     if (st.connected) {
@@ -1244,31 +1523,7 @@ function bind() {
   });
   $('#use-now').addEventListener('click', () => { $('#f-end').value = nowHHMM(); schedulePreview(); });
 
-  const jira = $('#f-jira');
-  const verifySoon = debounce(() => { if (JIRA_KEY.test(jira.value.trim())) verifyJira(); }, 650);
-  jira.addEventListener('input', () => {
-    state.jiraVerified = null;
-    jira.classList.remove('invalid');
-    setJiraStatus('', '');
-    verifySoon();
-    schedulePreview();
-  });
-  jira.addEventListener('blur', () => { jira.value = jira.value.trim().toUpperCase(); if (jira.value) verifyJira(); });
-  jira.addEventListener('keydown', e => {
-    if (e.key === '?' ) { e.preventDefault(); toggleJiraMenu(true); }
-    if (e.key === 'Escape' && !$('#jira-menu').classList.contains('hidden')) {
-      toggleJiraMenu(false);
-      e.stopPropagation();  // only close the menu, don't also cancel editing
-    }
-  });
-  $('#jira-recent-btn').addEventListener('click', () => toggleJiraMenu());
-  $('#jira-menu').addEventListener('click', e => {
-    const b = e.target.closest('button[data-idx]');
-    if (b) pickJira(state.jiraRecent[Number(b.dataset.idx)]);
-  });
-  document.addEventListener('click', e => {
-    if (!e.target.closest('#jira-field')) toggleJiraMenu(false);
-  });
+  wireConnectorFields();
 
   $('#view-day').addEventListener('click', e => {
     if (e.target.closest('[data-clear-filter]')) { setFilter(null); return; }
@@ -1316,7 +1571,7 @@ function bind() {
   $('#cancel-edit').addEventListener('click', endEdit);
   $('#delete-btn').addEventListener('click', deleteEntry);
   $('#settings-form').addEventListener('submit', saveSettings);
-  $('#add-jira').addEventListener('click', () => addJiraInstance());
+  wireConnectorSettings();
   $('#r-enabled').addEventListener('change', e => updateReminder({ enabled: e.target.checked }));
   $('#r-threshold').addEventListener('change', e => updateReminder({ threshold_minutes: e.target.value }));
   $('#r-test').addEventListener('click', async () => {
@@ -1329,7 +1584,7 @@ function bind() {
     if (e.key === 'Escape' && state.view === 'day' && state.editing && !state.saving) { e.preventDefault(); endEdit(); return; }
     if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
     if (state.view === 'settings') return;
-    if (e.key === 'Escape' && !$('#jira-menu').classList.contains('hidden')) { toggleJiraMenu(false); return; }
+    if (e.key === 'Escape' && anyOptionMenuOpen()) { closeOptionMenus(); return; }
     if (e.key === 'Escape' && state.view === 'day' && state.filter) { setFilter(null); return; }
     if (e.key === 'ArrowLeft') step(-1);
     else if (e.key === 'ArrowRight') step(1);

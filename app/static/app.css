@@ -181,6 +181,7 @@ main { padding: 20px 24px 40px; }
 }
 .panel-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
 .panel-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.panel-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .setting-switch { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
 .setting-switch p { margin: 2px 0 0; }
 .total { text-align: right; }
@@ -280,7 +281,7 @@ main { padding: 20px 24px 40px; }
 .e-hours { font: 600 13px var(--mono); font-variant-numeric: tabular-nums; }
 .e-task { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .e-task.nonbill { font-style: italic; }
-.jira-chip {
+.link-chip {
   display: inline-block; font: 600 11.5px var(--mono); padding: 1px 6px; margin-right: 6px;
   border-radius: 5px; background: var(--accent-weak); color: var(--accent); vertical-align: 1px;
 }
@@ -493,7 +494,7 @@ input.invalid { border-color: var(--danger); }
 .settings .panel > .grid-2, .settings .panel > .grid-3, .settings .panel > .field { margin-top: 14px; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
 .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 16px; }
-.jira-instance { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 14px; }
+.c-setting-item { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 14px; }
 .settings-actions { display: flex; justify-content: flex-end; align-items: center; gap: 14px; }
 .reminder-panel { margin-top: 16px; display: flex; flex-direction: column; gap: 14px; }
 

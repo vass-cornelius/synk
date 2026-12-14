@@ -13,7 +13,7 @@ def mock_config():
         "moco_user_id": 123,
         "default_task_name": "^CH: Main",
         "task_filter_regex": "^MK:",
-        "jira_instances": {},
+        "connectors": [],
         "min_duration_minutes": None,
         "max_duration_minutes": None,
         "project_duration_rules": {}
@@ -325,6 +325,11 @@ def test_planning_flags_default_to_on(monkeypatch):
 
 from datetime import datetime, timezone  # noqa: E402
 
+from connectors import read_links  # noqa: E402
+from connectors.base import Booking, Connector, SyncResult  # noqa: E402
+from connectors.jira import JiraConnector  # noqa: E402
+from logic import describe_activity, previous_entry  # noqa: E402
+
 import requests  # noqa: E402
 
 WORK_DATE = date(2026, 11, 30)
@@ -347,14 +352,21 @@ def jira_tracker(mock_config):
     client = MagicMock()
     client.myself.return_value = {"accountId": "me-id"}
     client.worklogs.return_value = []
-    mock_config["jira_instances"] = {"work": {"client": client, "keys": ["PROJ", "OPS"]}}
+    jira = JiraConnector({"work": {"name": "work", "client": client, "keys": ["PROJ", "OPS"], "server": "https://w", "auth": None}})
+    mock_config["connectors"] = [jira]
     return TimeTracker(mock_config), client
 
 
 def _entry(jira_id=None, jira_client=None, start="09:00", end="10:30", hours=1.5, comment="Fix login"):
-    return {"selected_project": {"id": 1}, "selected_task": {"id": 100}, "jira_id": jira_id,
-            "jira_issue": "issue" if jira_id else None, "jira_client": jira_client,
+    return {"selected_project": {"id": 1}, "selected_task": {"id": 100},
+            "links": {"jira": {"jira_key": jira_id}} if jira_id else {},
             "comment": comment, "start_time": start, "end_time": end, "duration_hours": hours}
+
+
+def _previous(jira_id="PROJ-1", start="09:00", end="10:00"):
+    """An entry as it was before a change, as read back from Moco (see logic.previous_entry)."""
+    return {"links": {"jira": {"jira_key": jira_id}} if jira_id else {}, "start_time": start, "end_time": end,
+            "hours": 1.0, "comment": "Fix login"}
 
 
 def test_find_jira_worklog_matches_own_worklog_at_start_time(jira_tracker):
@@ -365,15 +377,15 @@ def test_find_jira_worklog_matches_own_worklog_at_start_time(jira_tracker):
         _worklog(_started(10)),
         mine,
     ]
-    assert tracker.find_jira_worklog("PROJ-1", WORK_DATE, "09:00", "10:00") is mine
+    assert tracker.connector("jira").find_worklog("PROJ-1", WORK_DATE, "09:00", "10:00") is mine
 
 
 def test_find_jira_worklog_uses_time_part_when_ambiguous(jira_tracker):
     tracker, client = jira_tracker
     right = _worklog(_started(9), comment="B (0900-0930)")
     client.worklogs.return_value = [_worklog(_started(9), comment="A (0900-1000)"), right]
-    assert tracker.find_jira_worklog("PROJ-1", WORK_DATE, "09:00", "09:30") is right
-    assert tracker.find_jira_worklog("PROJ-1", WORK_DATE, "09:00", "11:00") is None
+    assert tracker.connector("jira").find_worklog("PROJ-1", WORK_DATE, "09:00", "09:30") is right
+    assert tracker.connector("jira").find_worklog("PROJ-1", WORK_DATE, "09:00", "11:00") is None
 
 
 def test_update_entry_same_ticket_updates_worklog(jira_tracker):
@@ -381,7 +393,7 @@ def test_update_entry_same_ticket_updates_worklog(jira_tracker):
     worklog = _worklog(_started(9), comment="Fix (0900-1000)")
     client.worklogs.return_value = [worklog]
     result = tracker.update_entry(WORK_DATE, 55, _entry("PROJ-1", client),
-                                  {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+                                  _previous())
 
     url = tracker.moco_session.put.call_args[0][0]
     assert url.endswith("/activities/55")
@@ -400,7 +412,7 @@ def test_update_entry_moves_worklog_to_new_ticket(jira_tracker):
     old = _worklog(_started(9), comment="(0900-1000)")
     client.worklogs.return_value = [old]
     result = tracker.update_entry(WORK_DATE, 55, _entry("OPS-2", client),
-                                  {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+                                  _previous())
     old.delete.assert_called_once()
     client.add_worklog.assert_called_once()
     assert client.add_worklog.call_args[1]["timeSpentSeconds"] == 5400
@@ -411,7 +423,7 @@ def test_update_entry_removing_ticket_deletes_worklog(jira_tracker):
     tracker, client = jira_tracker
     old = _worklog(_started(9))
     client.worklogs.return_value = [old]
-    tracker.update_entry(WORK_DATE, 55, _entry(), {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+    tracker.update_entry(WORK_DATE, 55, _entry(), _previous())
     old.delete.assert_called_once()
     client.add_worklog.assert_not_called()
 
@@ -419,7 +431,7 @@ def test_update_entry_removing_ticket_deletes_worklog(jira_tracker):
 def test_update_entry_never_adds_a_second_worklog_when_the_old_one_is_missing(jira_tracker):
     tracker, client = jira_tracker
     result = tracker.update_entry(WORK_DATE, 55, _entry("PROJ-1", client),
-                                  {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+                                  _previous())
     tracker.moco_session.put.assert_called_once()
     client.add_worklog.assert_not_called()
     assert "Could not find your worklog on PROJ-1" in result["warnings"][0]
@@ -427,7 +439,7 @@ def test_update_entry_never_adds_a_second_worklog_when_the_old_one_is_missing(ji
 
 def test_update_entry_adds_worklog_when_ticket_is_new(jira_tracker):
     tracker, client = jira_tracker
-    result = tracker.update_entry(WORK_DATE, 55, _entry("PROJ-1", client), {"jira_id": None, "start_time": "09:00"})
+    result = tracker.update_entry(WORK_DATE, 55, _entry("PROJ-1", client), _previous(None, end=None))
     client.worklogs.assert_not_called()
     client.add_worklog.assert_called_once()
     assert result == {"notes": ["JIRA worklog added on PROJ-1"], "warnings": []}
@@ -440,7 +452,7 @@ def test_update_entry_moco_failure_leaves_jira_alone(jira_tracker):
     tracker.moco_session.put.return_value.raise_for_status.side_effect = error
     with pytest.raises(SynkError, match="locked"):
         tracker.update_entry(WORK_DATE, 55, _entry("PROJ-1", client),
-                             {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+                             _previous())
     client.worklogs.assert_not_called()
 
 
@@ -448,7 +460,7 @@ def test_delete_entry_removes_moco_entry_and_worklog(jira_tracker):
     tracker, client = jira_tracker
     worklog = _worklog(_started(9))
     client.worklogs.return_value = [worklog]
-    result = tracker.delete_entry(WORK_DATE, 55, {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+    result = tracker.delete_entry(WORK_DATE, 55, _previous())
     assert tracker.moco_session.delete.call_args[0][0].endswith("/activities/55")
     worklog.delete.assert_called_once()
     assert result == {"notes": ["JIRA worklog on PROJ-1 removed"], "warnings": []}
@@ -458,13 +470,154 @@ def test_update_entry_moves_worklog_between_jira_instances(jira_tracker):
     """A wrong ticket in one JIRA instance, corrected to a ticket in another instance."""
     tracker, old_client = jira_tracker
     new_client = MagicMock()
-    tracker.config["jira_instances"]["other"] = {"client": new_client, "keys": ["SUP"]}
+    tracker.connector("jira").instances["other"] = {"name": "other", "client": new_client, "keys": ["SUP"]}
     old = _worklog(_started(9), comment="(0900-1000)")
     old_client.worklogs.return_value = [old]
     result = tracker.update_entry(WORK_DATE, 55, _entry("SUP-7", new_client),
-                                  {"jira_id": "PROJ-1", "start_time": "09:00", "end_time": "10:00"})
+                                  _previous())
     old_client.worklogs.assert_called_once_with("PROJ-1")
     old.delete.assert_called_once()
     old_client.add_worklog.assert_not_called()
     new_client.add_worklog.assert_called_once()
     assert result["notes"] == ["JIRA worklog on PROJ-1 removed", "JIRA worklog added on SUP-7"]
+
+
+# --- connectors ------------------------------------------------------------------
+
+
+def test_save_entry_writes_moco_then_adds_worklog(jira_tracker):
+    tracker, client = jira_tracker
+    result = tracker.save_entry(WORK_DATE, _entry("PROJ-1", start="09:00", end="10:30"))
+    assert tracker.moco_session.post.call_args[1]["json"]["description"] == "PROJ-1 Fix login (0900-1030)"
+    assert client.add_worklog.call_args[1]["issue"] == "PROJ-1"
+    assert client.add_worklog.call_args[1]["comment"] == "Fix login (0900-1030)"
+    assert result == {"notes": ["JIRA worklog added on PROJ-1"], "warnings": []}
+
+
+def test_save_entry_turns_worklog_failure_into_warning(jira_tracker):
+    from jira import JIRAError
+    tracker, client = jira_tracker
+    client.add_worklog.side_effect = JIRAError(text="nope")
+    result = tracker.save_entry(WORK_DATE, _entry("PROJ-1"))
+    tracker.moco_session.post.assert_called_once()
+    assert result["notes"] == [] and "Could not add the worklog on PROJ-1: nope" in result["warnings"][0]
+
+
+def test_a_failing_connector_never_breaks_the_others(jira_tracker):
+    tracker, client = jira_tracker
+
+    class Broken(Connector):
+        id, name = "broken", "Broken"
+
+        def create(self, booking, values):
+            raise RuntimeError("boom")
+
+    tracker.connectors.insert(0, Broken())
+    entry = _entry("PROJ-1")
+    entry["links"] = {"broken": {"x": "1"}, **entry["links"]}
+    result = tracker.save_entry(WORK_DATE, entry)
+    assert result["warnings"] == ["Broken: boom"]
+    assert result["notes"] == ["JIRA worklog added on PROJ-1"]
+
+
+def test_change_of_an_entry_linked_to_a_connector_that_isnt_set_up(tracker):
+    result = tracker.delete_entry(WORK_DATE, 55, _previous("PROJ-1"))
+    tracker.moco_session.delete.assert_called_once()
+    assert result == {"notes": [], "warnings": ["JIRA isn't set up in Synk, so it wasn't changed; check it yourself."]}
+
+
+def test_read_links_and_describe_activity():
+    assert read_links("proj-12 Fix login") == ({"jira": {"jira_key": "PROJ-12"}}, "Fix login")
+    assert read_links("Daily") == ({}, "Daily")
+    described = describe_activity({"description": "PROJ-12 Fix login (0900-0930)"})
+    assert described == {"start_time": "09:00", "end_time": "09:30", "description": "PROJ-12 Fix login",
+                         "comment": "Fix login", "links": {"jira": {"jira_key": "PROJ-12"}}}
+    assert previous_entry({"description": "Daily (0800-0815)", "hours": 0.25}) == {
+        "start_time": "08:00", "end_time": "08:15", "hours": 0.25, "comment": "Daily", "links": {}}
+
+
+def test_jira_connector_from_env_and_settings():
+    env = {"JIRA_INSTANCES": "work, client", "JIRA_WORK_SERVER": "https://w", "JIRA_WORK_USER_EMAIL": "a@b",
+           "JIRA_WORK_API_TOKEN": "t", "JIRA_WORK_PROJECT_KEYS": "proj, ops",
+           "JIRA_CLIENT_SERVER": "https://c", "JIRA_CLIENT_USER_EMAIL": "a@b", "JIRA_CLIENT_API_TOKEN": "t",
+           "JIRA_CLIENT_PROJECT_KEYS": "SUP"}
+    jira = JiraConnector.from_env(env)
+    assert jira.instances["work"]["keys"] == ["PROJ", "OPS"]
+    assert jira.instance_for("sup-1")["name"] == "client" and jira.instance_for("X-1") is None
+    assert jira.summary() == "2 JIRA" and jira.detail() == "JIRA: client, work"
+    assert JiraConnector.from_env({}) is None
+    with pytest.raises(SynkError, match="Missing configuration for JIRA instance 'work'"):
+        JiraConnector.from_env({"JIRA_INSTANCES": "work"})
+
+
+def test_jira_check_and_resolve(jira_tracker):
+    tracker, _client = jira_tracker
+    jira = tracker.connector("jira")
+    with patch("connectors.jira.search_jira_issues", return_value=[{"key": "PROJ-1", "fields": {"summary": "Fix"}}]):
+        assert jira.check("jira_key", "proj-1").label == "Fix"
+        assert jira.resolve({"jira_key": " proj-1 "}) == {"jira_key": "PROJ-1"}
+    assert jira.resolve({"jira_key": ""}) is None
+    with patch("connectors.jira.search_jira_issues", return_value=[]):
+        with pytest.raises(SynkError, match="not found"):
+            jira.resolve({"jira_key": "PROJ-9"})
+    with pytest.raises(SynkError, match="No JIRA instance configured for project key 'NOPE'"):
+        jira.check("jira_key", "NOPE-1")
+
+
+def test_question_steps_puts_unlisted_connectors_after_the_task():
+    jira, other = MagicMock(id="jira"), MagicMock(id="vertec")
+    order = ["project", "task", "jira", "comment", "time"]
+    assert track_time.question_steps(order, [jira]) == order
+    assert track_time.question_steps(order, [jira, other]) == ["project", "task", "vertec", "jira", "comment", "time"]
+    assert track_time.question_steps(["time", "project"], [jira]) == ["time", "project", "jira"]
+
+
+# --- connector settings ------------------------------------------------------------
+
+from connectors.base import SettingField, SettingsForm  # noqa: E402
+
+
+class _Single(Connector):
+    """A connector with a single (not repeatable) settings form, as Vertec would have."""
+    id, name = "single", "Single"
+
+    @classmethod
+    def settings_form(cls):
+        return SettingsForm(fields=[SettingField("url", "Server URL", kind="url"),
+                                    SettingField("token", "API token", kind="secret"),
+                                    SettingField("team", "Team", required=False, uppercase=True)])
+
+
+def test_single_settings_round_trip():
+    updates = _Single.settings_updates({"url": "https://v", "token": "s3cret", "team": "zh"}, {})
+    assert updates == {"SINGLE_URL": "https://v", "SINGLE_TOKEN": "s3cret", "SINGLE_TEAM": "ZH"}
+    assert _Single.load_settings(updates) == {"url": "https://v", "token": "s3cret", "team": "ZH"}
+    assert _Single.read_settings(updates) == {"url": "https://v", "token_set": True, "team": "ZH"}
+
+
+def test_single_settings_keep_secret_and_allow_not_set_up():
+    current = {"SINGLE_URL": "https://v", "SINGLE_TOKEN": "s3cret"}
+    assert "SINGLE_TOKEN" not in _Single.settings_updates({"url": "https://w", "token": ""}, current)
+    with pytest.raises(ValueError, match="Single: API token is required"):
+        _Single.settings_updates({"url": "https://w", "token": ""}, {})
+    # Left empty: not set up (the caller removes its keys), and load_settings says so.
+    assert _Single.form_is_empty({"url": "", "token": "", "team": ""}) and not _Single.form_is_empty({"url": "x"})
+    assert _Single.settings_updates({"url": "", "token": "", "team": ""}, {}) == {}
+    assert _Single.load_settings({}) is None
+    with pytest.raises(SynkError, match="Missing configuration for Single: API token"):
+        _Single.load_settings({"SINGLE_URL": "https://v"})
+
+
+def test_jira_settings_keep_their_env_names():
+    updates = JiraConnector.settings_updates(
+        [{"name": "work", "server": "https://w", "email": "a@b", "token": "t", "keys": "proj, ops"}], {})
+    assert updates == {"JIRA_WORK_SERVER": "https://w", "JIRA_WORK_USER_EMAIL": "a@b", "JIRA_WORK_API_TOKEN": "t",
+                       "JIRA_WORK_PROJECT_KEYS": "PROJ, OPS", "JIRA_INSTANCES": "work"}
+    assert JiraConnector.from_env(updates).instances["work"]["keys"] == ["PROJ", "OPS"]
+
+
+def test_settings_keys_and_is_configured():
+    env = {"JIRA_INSTANCES": "work", "JIRA_WORK_SERVER": "s", "JIRA_WORK_API_TOKEN": "t", "OTHER": "x"}
+    assert sorted(JiraConnector.settings_keys(env)) == ["JIRA_INSTANCES", "JIRA_WORK_API_TOKEN", "JIRA_WORK_SERVER"]
+    assert JiraConnector.is_configured(env) and not JiraConnector.is_configured({"JIRA_INSTANCES": ""})
+    assert _Single.is_configured({"SINGLE_TOKEN": "t"}) and not _Single.is_configured({"SINGLE_URL": ""})

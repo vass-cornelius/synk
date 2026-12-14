@@ -19,7 +19,7 @@ import time
 import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
@@ -28,13 +28,18 @@ if str(ROOT_DIR) not in sys.path:
 
 from dotenv import dotenv_values  # noqa: E402
 
+import connectors  # noqa: E402  (JIRA and the other systems entries are mirrored to)
 import track_time  # noqa: E402  (original CLI module, reused for config/client setup)
 from logic import (  # noqa: E402  (original business logic, reused as-is)
+    TIME_PART_RE,
     SynkError,
     TimeTracker,
+    build_description,
+    describe_activity,
     moco_get,
     parse_and_validate_time_input,
     planned_hours_by_day,
+    previous_entry,
     split_planned_projects,
 )
 
@@ -42,9 +47,6 @@ ENV_PATH = ROOT_DIR / ".env"
 STATE_DIR = APP_DIR / ".state"
 BUNDLE_ID = "local.synk.app"
 
-TIME_PART_RE = re.compile(r"\((\d{4})-(\d{4})\)")
-TIME_PART_TRAILING_RE = re.compile(r"\s*\(\d{4}-\d{4}\)$")
-JIRA_KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]+-\d+)\b")
 CLOCK_RE = re.compile(r"^\d{1,2}:\d{2}$")
 
 
@@ -99,37 +101,30 @@ def normalize_end(value: str) -> str:
     return raw
 
 
-def build_description(jira_id: Optional[str], comment: Optional[str], start: str, end: str) -> str:
-    """Mirrors the description format written by TimeTracker.save_entry."""
-    time_part = f"({start.replace(':', '')}-{end.replace(':', '')})"
-    return " ".join(p for p in [jira_id, comment, time_part] if p)
-
-
 def format_activity(activity: Dict[str, Any]) -> Dict[str, Any]:
-    description = activity.get("description") or ""
-    start = end = None
-    match = TIME_PART_RE.search(description)
-    if match:
-        s, e = match.groups()
-        start, end = f"{s[:2]}:{s[2:]}", f"{e[:2]}:{e[2:]}"
-    clean = TIME_PART_TRAILING_RE.sub("", description).strip()
-    jira_match = JIRA_KEY_RE.match(clean)
+    described = describe_activity(activity)
     project = activity.get("project") or {}
     customer = activity.get("customer") or {}
     task = activity.get("task") or {}
+    links = []
+    for connector_id, values in described["links"].items():
+        cls = connectors.connector_class(connector_id)
+        links.append({"connector": connector_id, "name": cls.name, "values": values,
+                      "label": cls.label(values), "undo": cls.undo_note(values)})
     return {
         "id": activity.get("id"),
         "date": activity.get("date"),
-        "start": start,
-        "end": end,
+        "start": described["start_time"],
+        "end": described["end_time"],
         "hours": activity.get("hours") or 0,
         "project": project.get("name", "N/A"),
         "project_id": project.get("id"),
         "customer": customer.get("name"),
         "task": (task.get("name") or "N/A").split("|")[0].strip(),
         "task_id": task.get("id"),
-        "description": clean,
-        "jira_key": jira_match.group(1).upper() if jira_match else None,
+        "description": described["description"],
+        "comment": described["comment"],
+        "links": links,
         "billable": activity.get("billable", True),
         "locked": locked_reason(activity),
     }
@@ -144,12 +139,6 @@ def locked_reason(activity: Dict[str, Any]) -> Optional[str]:
     if activity.get("timer_started_at"):
         return "Its timer is still running in Moco."
     return None
-
-
-def previous_entry(activity: Dict[str, Any]) -> Dict[str, Any]:
-    """What TimeTracker.update_entry/delete_entry need to know about the entry before the change."""
-    formatted = format_activity(activity)
-    return {"jira_id": formatted["jira_key"], "start_time": formatted["start"], "end_time": formatted["end"]}
 
 
 def _activity_sort_key(activity: Dict[str, Any]):
@@ -169,8 +158,9 @@ def quote_env_value(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def write_env_updates(path: Path, updates: Dict[str, str], backup_dir: Optional[Path] = None) -> None:
-    """Updates KEY=value lines in place, keeping comments, order and unknown keys."""
+def write_env_updates(path: Path, updates: Dict[str, str], backup_dir: Optional[Path] = None,
+                      remove: Iterable[str] = ()) -> None:
+    """Updates KEY=value lines in place, keeping comments, order and unknown keys; drops the keys in remove."""
     lines: List[str] = []
     if path.exists():
         lines = path.read_text().splitlines()
@@ -181,9 +171,12 @@ def write_env_updates(path: Path, updates: Dict[str, str], backup_dir: Optional[
             os.chmod(backup, 0o600)
 
     remaining = dict(updates)
+    dropped = set(remove) - set(updates)
     out: List[str] = []
     for line in lines:
         match = _ENV_LINE_RE.match(line)
+        if match and match.group(1) in dropped:
+            continue
         if match and match.group(1) in remaining:
             key = match.group(1)
             out.append(f"{key}={quote_env_value(remaining.pop(key))}")
@@ -359,7 +352,9 @@ class SynkService:
             "error": self.connect_error,
             "user": self.user,
             "moco_subdomain": cfg.get("moco_subdomain"),
-            "jira_instances": sorted(cfg.get("jira_instances", {}).keys()),
+            "connectors": [{"id": c.id, "name": c.name, "summary": c.summary(), "detail": c.detail(),
+                            "fields": [f.to_dict() for f in c.fields()]}
+                           for c in (self.tracker.connectors if self.tracker else [])],
             "warn_over_plan": bool(cfg.get("warn_over_plan")),
             "rules": {
                 "min_minutes": cfg.get("min_duration_minutes"),
@@ -486,6 +481,7 @@ class SynkService:
                            "billable": t.get("billable", True)} for t in tasks],
                 "default_task_id": default_task["id"] if default_task else None,
                 "hidden": project["id"] not in visible_ids,
+                "connectors": [c.id for c in tracker.connectors if c.applies_to(project)],
             })
         payload = {
             "projects": out,
@@ -510,8 +506,9 @@ class SynkService:
     # -- duration & saving --------------------------------------------------
 
     def duration(self, start: str, end: str, project_id: Any = None,
-                 day: Optional[date] = None, jira_key: Optional[str] = None,
+                 day: Optional[date] = None, links: Optional[Dict[str, Any]] = None,
                  comment: Optional[str] = None) -> Dict[str, Any]:
+        """The entry's times and hours after rounding and rules, and the Moco description it would get."""
         tracker = self._require()
         start_str = normalize_start(start)
         project = self._project(project_id, day or date.today()) if project_id else None
@@ -519,13 +516,28 @@ class SynkService:
             end_str, hours = tracker.calculate_duration(start_str, normalize_end(end), project=project)
         except ValueError as e:
             raise ApiError(str(e))
-        jira_id = jira_key.strip().upper() if jira_key and jira_key.strip() else None
+        shown = {c.id: (links or {}).get(c.id) for c in tracker.connectors if project is None or c.applies_to(project)}
         return {
             "start": start_str,
             "end": end_str,
             "hours": round(hours, 4),
-            "description": build_description(jira_id, (comment or "").strip(), start_str, end_str),
+            "description": build_description(shown, (comment or "").strip(), start_str, end_str),
         }
+
+    def _links(self, tracker: TimeTracker, payload: Dict[str, Any], project: Dict[str, Any]) -> Dict[str, Any]:
+        """The connector values entered in the form, checked: {connector id: values}."""
+        entered = payload.get("links") or {}
+        links = {}
+        for connector in tracker.connectors:
+            if not connector.applies_to(project):
+                continue
+            try:
+                values = connector.resolve(entered.get(connector.id) or {}, project)
+            except SynkError as e:
+                raise ApiError(str(e))
+            if values:
+                links[connector.id] = values
+        return links
 
     def _entry_data(self, tracker: TimeTracker, payload: Dict[str, Any], day: date) -> Dict[str, Any]:
         """Validates the form fields and builds the entry dict that TimeTracker.save_entry expects."""
@@ -536,51 +548,31 @@ class SynkService:
             raise ApiError("Pick a task.")
 
         timing = self.duration(payload.get("start", ""), payload.get("end", ""), project["id"], day)
-
-        jira_issue = jira_id = jira_client = None
-        jira_key = (payload.get("jira_key") or "").strip()
-        if jira_key:
-            try:
-                verified = tracker.verify_jira_ticket(jira_key)
-            except SynkError as e:
-                raise ApiError(str(e))
-            if not verified:
-                raise ApiError(f"JIRA ticket '{jira_key.upper()}' not found.", 404)
-            jira_issue, jira_id, jira_client, _summary = verified
-
         return {
             "selected_project": project,
             "selected_task": task,
-            "jira_issue": jira_issue,
-            "jira_id": jira_id,
-            "jira_client": jira_client,
+            "links": self._links(tracker, payload, project),
             "comment": (payload.get("comment") or "").strip(),
             "start_time": timing["start"],
             "end_time": timing["end"],
             "duration_hours": timing["hours"],
         }
 
+    @staticmethod
+    def _sync_payload(result: Dict[str, List[str]]) -> Dict[str, Any]:
+        return {"notes": result["notes"], "warning": " ".join(result["warnings"]) or None}
+
     def save_entry(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         tracker = self._require()
         day = parse_day(payload.get("date"))
         entry = self._entry_data(tracker, payload, day)
-        jira_id = entry["jira_id"]
-        timing = {"start": entry["start_time"], "end": entry["end_time"]}
-
-        warning = None
         try:
-            tracker.save_entry(day, entry)
+            result = tracker.save_entry(day, entry)
         except SynkError as e:
-            message = str(e)
-            if message.startswith("Failed to add JIRA worklog"):
-                warning = f"Saved to Moco, but the JIRA worklog failed: {message}"
-            else:
-                raise ApiError(message, 502)
+            raise ApiError(str(e), 502)
         finally:
             self._projects_cache.pop(day.isoformat(), None)
-
-        return {"saved": True, "jira_logged": bool(jira_id) and warning is None,
-                "warning": warning, "start": timing["start"], "end": timing["end"]}
+        return {"saved": True, "start": entry["start_time"], "end": entry["end_time"], **self._sync_payload(result)}
 
     def _own_activity(self, tracker: TimeTracker, activity_id: Any) -> Dict[str, Any]:
         """The Moco entry to change or delete, after checking that it is yours and not locked."""
@@ -600,7 +592,7 @@ class SynkService:
         return activity
 
     def update_entry(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Changes an entry (project, task, JIRA ticket, comment, times) on its own day."""
+        """Changes an entry (project, task, connector values, comment, times) on its own day."""
         tracker = self._require()
         activity = self._own_activity(tracker, payload.get("id"))
         day = parse_day(activity.get("date"))
@@ -611,11 +603,10 @@ class SynkService:
             raise ApiError(str(e), 502)
         finally:
             self._projects_cache.pop(day.isoformat(), None)
-        return {"saved": True, "start": entry["start_time"], "end": entry["end_time"],
-                "notes": result["notes"], "warning": " ".join(result["warnings"]) or None}
+        return {"saved": True, "start": entry["start_time"], "end": entry["end_time"], **self._sync_payload(result)}
 
     def delete_entry(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Deletes an entry and the JIRA worklog Synk added for it."""
+        """Deletes an entry and what the connectors added for it (e.g. its JIRA worklog)."""
         tracker = self._require()
         activity = self._own_activity(tracker, payload.get("id"))
         day = parse_day(activity.get("date"))
@@ -625,47 +616,56 @@ class SynkService:
             raise ApiError(str(e), 502)
         finally:
             self._projects_cache.pop(day.isoformat(), None)
-        return {"deleted": True, "notes": result["notes"], "warning": " ".join(result["warnings"]) or None}
+        return {"deleted": True, **self._sync_payload(result)}
 
-    # -- JIRA ------------------------------------------------------------------
+    # -- connectors ----------------------------------------------------------
 
-    def jira_recent(self) -> List[Dict[str, Any]]:
+    def _connector(self, tracker: TimeTracker, connector_id: str, field_name: str):
+        connector = tracker.connector(connector_id or "")
+        if connector is None:
+            raise ApiError(f"'{connector_id}' isn't set up.", 404)
+        if field_name not in {f.name for f in connector.fields()}:
+            raise ApiError(f"{connector.name} has no field '{field_name}'.", 404)
+        return connector
+
+    def connector_options(self, connector_id: str, field_name: str, project_id: Any = None,
+                          day: Optional[date] = None) -> Dict[str, Any]:
+        """Values to pick from for a connector's field, e.g. your recent JIRA tickets."""
         tracker = self._require()
-        issues = tracker.search_recent_jira_issues()
-        return [{"key": i["key"], "summary": i.get("fields", {}).get("summary", ""),
-                 "instance": i.get("instance_name")} for i in issues]
-
-    def jira_verify(self, key: str) -> Dict[str, Any]:
-        tracker = self._require()
-        key = (key or "").strip()
-        if not key:
-            raise ApiError("Enter a ticket key, e.g. PROJ-123.")
+        connector = self._connector(tracker, connector_id, field_name)
+        project = self._project(project_id, day or date.today()) if project_id else None
         try:
-            verified = tracker.verify_jira_ticket(key)
+            options = connector.options(field_name, project)
         except SynkError as e:
-            raise ApiError(str(e))
-        if not verified:
-            raise ApiError(f"JIRA ticket '{key.upper()}' not found.", 404)
-        _issue, jira_id, _client, summary = verified
-        return {"key": jira_id, "summary": summary}
+            raise ApiError(str(e), 502)
+        return {"options": [o.to_dict() for o in options]}
+
+    def connector_check(self, connector_id: str, field_name: str, value: str) -> Dict[str, Any]:
+        """Looks a value up, e.g. a JIRA ticket: returns it normalized with its label (the summary)."""
+        tracker = self._require()
+        connector = self._connector(tracker, connector_id, field_name)
+        value = (value or "").strip()
+        if not value:
+            raise ApiError("Enter a value.")
+        try:
+            return connector.check(field_name, value).to_dict()
+        except SynkError as e:
+            raise ApiError(str(e), 404 if "not found" in str(e) else 400)
 
     # -- settings (.env) -------------------------------------------------------
 
     def get_settings(self) -> Dict[str, Any]:
         values = dotenv_values(self.env_path) if self.env_path.exists() else {}
         get = lambda k: values.get(k) or ""  # noqa: E731
-        instances = [n.strip() for n in get("JIRA_INSTANCES").split(",") if n.strip()]
         return {
             "configured": self.env_path.exists(),
             "moco_subdomain": get("MOCO_SUBDOMAIN"),
             "moco_api_key_set": bool(get("MOCO_API_KEY")),
-            "jira": [{
-                "name": name,
-                "server": get(f"JIRA_{name.upper()}_SERVER"),
-                "email": get(f"JIRA_{name.upper()}_USER_EMAIL"),
-                "token_set": bool(get(f"JIRA_{name.upper()}_API_TOKEN")),
-                "keys": get(f"JIRA_{name.upper()}_PROJECT_KEYS"),
-            } for name in instances],
+            # Each connector's settings form and values (secrets only as "<field>_set"), for the form to render.
+            # Only set-up connectors get a panel; the others are offered under "Add connector".
+            "connectors": [{"id": cls.id, "name": cls.name, "form": cls.settings_form().to_dict(),
+                            "value": cls.read_settings(values), "configured": cls.is_configured(values)}
+                           for cls in connectors.CONNECTORS if cls.settings_form()],
             "default_task_name": get("DEFAULT_TASK_NAME"),
             "task_filter_regex": get("TASK_FILTER_REGEX"),
             "hide_unplanned_projects": track_time.parse_flag(get("HIDE_UNPLANNED_PROJECTS"), default=True),
@@ -675,6 +675,30 @@ class SynkService:
             "duration_rounding_increment": get("DURATION_ROUNDING_INCREMENT"),
             "project_duration_rules": get("PROJECT_DURATION_RULES"),
         }
+
+    @staticmethod
+    def _connector_settings(sent: Optional[Dict[str, Any]], current: Dict[str, Any],
+                            updates: Dict[str, str]) -> set:
+        """
+        Adds the connectors' .env updates to updates and returns the keys to delete. sent holds the settings
+        of the connectors in use, by id; a connector missing from it was removed, and its settings (tokens
+        included) are deleted. So are those of removed instances. Without sent, connectors are left as they are.
+        """
+        removed: set = set()
+        if sent is None:
+            return removed
+        for cls in connectors.CONNECTORS:
+            if cls.id not in sent or cls.form_is_empty(sent[cls.id]):  # removed, or left empty
+                removed.update(cls.settings_keys(current))
+                continue
+            try:
+                own = cls.settings_updates(sent[cls.id], current)
+            except ValueError as e:
+                raise ApiError(str(e))
+            after = {**current, **own}
+            updates.update(own)
+            removed.update(set(cls.settings_keys(current)) - set(cls.settings_keys(after)))
+        return removed
 
     def save_settings(self, data: Dict[str, Any]) -> Dict[str, Any]:
         current = dotenv_values(self.env_path) if self.env_path.exists() else {}
@@ -691,27 +715,7 @@ class SynkService:
         elif not current.get("MOCO_API_KEY"):
             raise ApiError("Moco API key is required.")
 
-        names: List[str] = []
-        for instance in data.get("jira") or []:
-            name = re.sub(r"[^A-Za-z0-9_]", "", str(instance.get("name") or "")).strip()
-            if not name:
-                raise ApiError("Every JIRA instance needs a short name (letters, digits, _).")
-            if name.upper() in (n.upper() for n in names):
-                raise ApiError(f"Duplicate JIRA instance name '{name}'.")
-            names.append(name)
-            prefix = f"JIRA_{name.upper()}_"
-            for field, key in (("server", "SERVER"), ("email", "USER_EMAIL")):
-                value = str(instance.get(field) or "").strip()
-                if not value:
-                    raise ApiError(f"JIRA '{name}': {field} is required.")
-                updates[prefix + key] = value
-            updates[prefix + "PROJECT_KEYS"] = str(instance.get("keys") or "").strip().upper()
-            token = str(instance.get("token") or "").strip()
-            if token:
-                updates[prefix + "API_TOKEN"] = token
-            elif not current.get(prefix + "API_TOKEN"):
-                raise ApiError(f"JIRA '{name}': API token is required.")
-        updates["JIRA_INSTANCES"] = ",".join(names)
+        removed = self._connector_settings(data.get("connectors"), current, updates)
 
         for field, key in (("default_task_name", "DEFAULT_TASK_NAME"), ("task_filter_regex", "TASK_FILTER_REGEX")):
             value = text(field)
@@ -751,7 +755,7 @@ class SynkService:
             rules = json.dumps(parsed, ensure_ascii=False)
         updates["PROJECT_DURATION_RULES"] = rules
 
-        write_env_updates(self.env_path, updates, backup_dir=self.state_dir)
+        write_env_updates(self.env_path, updates, backup_dir=self.state_dir, remove=removed)
         return self.connect()
 
 

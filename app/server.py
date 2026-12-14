@@ -89,12 +89,14 @@ class SynkServer:
             ("GET", "/api/projects"): lambda q, b: s.projects(parse_day(q.get("date")), q.get("refresh") == "1"),
             ("POST", "/api/duration"): lambda q, b: s.duration(
                 b.get("start", ""), b.get("end", ""), b.get("project_id"),
-                parse_day(b.get("date")), b.get("jira_key"), b.get("comment")),
+                parse_day(b.get("date")), b.get("links"), b.get("comment")),
             ("POST", "/api/entries"): save,
             ("POST", "/api/entries/update"): update,
             ("POST", "/api/entries/delete"): delete,
-            ("GET", "/api/jira/recent"): lambda q, b: {"issues": s.jira_recent()},
-            ("GET", "/api/jira/verify"): lambda q, b: s.jira_verify(q.get("key", "")),
+            ("GET", "/api/connectors/options"): lambda q, b: s.connector_options(
+                q.get("connector", ""), q.get("field", ""), q.get("project_id") or None, parse_day(q.get("date"))),
+            ("GET", "/api/connectors/check"): lambda q, b: s.connector_check(
+                q.get("connector", ""), q.get("field", ""), q.get("value", "")),
             ("GET", "/api/settings"): lambda q, b: s.get_settings(),
             ("POST", "/api/settings"): lambda q, b: (s.save_settings(b), r.poke())[0],
             ("GET", "/api/reminder"): lambda q, b: r.snapshot(),
