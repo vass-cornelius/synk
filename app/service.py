@@ -657,8 +657,10 @@ class SynkService:
             "configured": self.env_path.exists(),
             "moco_subdomain": get("MOCO_SUBDOMAIN"),
             "moco_api_key_set": bool(get("MOCO_API_KEY")),
-            # Each connector's own settings, under its id ("jira": its instances).
-            **{cls.id: cls.read_settings(values) for cls in connectors.CONNECTORS},
+            # Each connector's settings form and values (secrets only as "<field>_set"), for the form to render.
+            "connectors": [{"id": cls.id, "name": cls.name, "form": cls.settings_form().to_dict(),
+                            "value": cls.read_settings(values)}
+                           for cls in connectors.CONNECTORS if cls.settings_form()],
             "default_task_name": get("DEFAULT_TASK_NAME"),
             "task_filter_regex": get("TASK_FILTER_REGEX"),
             "hide_unplanned_projects": track_time.parse_flag(get("HIDE_UNPLANNED_PROJECTS"), default=True),
@@ -686,7 +688,7 @@ class SynkService:
 
         for cls in connectors.CONNECTORS:
             try:
-                updates.update(cls.settings_updates(data.get(cls.id), current))
+                updates.update(cls.settings_updates((data.get("connectors") or {}).get(cls.id), current))
             except ValueError as e:
                 raise ApiError(str(e))
 

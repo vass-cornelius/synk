@@ -570,3 +570,46 @@ def test_question_steps_puts_unlisted_connectors_after_the_task():
     assert track_time.question_steps(order, [jira]) == order
     assert track_time.question_steps(order, [jira, other]) == ["project", "task", "vertec", "jira", "comment", "time"]
     assert track_time.question_steps(["time", "project"], [jira]) == ["time", "project", "jira"]
+
+
+# --- connector settings ------------------------------------------------------------
+
+from connectors.base import SettingField, SettingsForm  # noqa: E402
+
+
+class _Single(Connector):
+    """A connector with a single (not repeatable) settings form, as Vertec would have."""
+    id, name = "single", "Single"
+
+    @classmethod
+    def settings_form(cls):
+        return SettingsForm(fields=[SettingField("url", "Server URL", kind="url"),
+                                    SettingField("token", "API token", kind="secret"),
+                                    SettingField("team", "Team", required=False, uppercase=True)])
+
+
+def test_single_settings_round_trip():
+    updates = _Single.settings_updates({"url": "https://v", "token": "s3cret", "team": "zh"}, {})
+    assert updates == {"SINGLE_URL": "https://v", "SINGLE_TOKEN": "s3cret", "SINGLE_TEAM": "ZH"}
+    assert _Single.load_settings(updates) == {"url": "https://v", "token": "s3cret", "team": "ZH"}
+    assert _Single.read_settings(updates) == {"url": "https://v", "token_set": True, "team": "ZH"}
+
+
+def test_single_settings_keep_secret_and_allow_not_set_up():
+    current = {"SINGLE_URL": "https://v", "SINGLE_TOKEN": "s3cret"}
+    assert "SINGLE_TOKEN" not in _Single.settings_updates({"url": "https://w", "token": ""}, current)
+    with pytest.raises(ValueError, match="Single: API token is required"):
+        _Single.settings_updates({"url": "https://w", "token": ""}, {})
+    # Left empty: not set up, and load_settings says so.
+    assert _Single.settings_updates({"url": "", "token": "", "team": ""}, {}) == {"SINGLE_URL": "", "SINGLE_TEAM": ""}
+    assert _Single.load_settings({}) is None
+    with pytest.raises(SynkError, match="Missing configuration for Single: API token"):
+        _Single.load_settings({"SINGLE_URL": "https://v"})
+
+
+def test_jira_settings_keep_their_env_names():
+    updates = JiraConnector.settings_updates(
+        [{"name": "work", "server": "https://w", "email": "a@b", "token": "t", "keys": "proj, ops"}], {})
+    assert updates == {"JIRA_WORK_SERVER": "https://w", "JIRA_WORK_USER_EMAIL": "a@b", "JIRA_WORK_API_TOKEN": "t",
+                       "JIRA_WORK_PROJECT_KEYS": "PROJ, OPS", "JIRA_INSTANCES": "work"}
+    assert JiraConnector.from_env(updates).instances["work"]["keys"] == ["PROJ", "OPS"]

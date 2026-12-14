@@ -19,12 +19,11 @@ from requests.auth import HTTPBasicAuth
 from jira import JIRA, JIRAError
 
 from errors import SynkError
-from connectors.base import Booking, Connector, Field, Option, SyncResult
+from connectors.base import Booking, Connector, Field, Option, SettingField, SettingsForm, SyncResult
 
 KEY_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]+-\d+)\b\s*")
 KEY_PATTERN = r"^[A-Za-z][A-Za-z0-9]+-\d+$"
 RECENT_JQL = 'assignee = currentUser() AND (status = "In Progress" OR updated >= -14d) ORDER BY updated DESC'
-INSTANCE_NAME_RE = re.compile(r"[^A-Za-z0-9_]")
 
 
 def search_jira_issues(jql, jira_server, auth, max_results=5):
@@ -45,10 +44,6 @@ def _error_text(e: Exception) -> str:
     return getattr(e, 'text', None) or str(e)
 
 
-def _instance_names(env: Mapping[str, str]) -> List[str]:
-    return [n.strip() for n in (env.get("JIRA_INSTANCES") or "").split(",") if n.strip()]
-
-
 class JiraConnector(Connector):
     id = "jira"
     name = "JIRA"
@@ -60,18 +55,30 @@ class JiraConnector(Connector):
     # -- configuration ---------------------------------------------------------
 
     @classmethod
+    def settings_form(cls) -> SettingsForm:
+        # The .env names (JIRA_<NAME>_SERVER, ...) predate the connectors; env= keeps them.
+        return SettingsForm(
+            description="Each instance logs work for the project keys you list. "
+                        "Tokens: id.atlassian.com → Security → API tokens.",
+            repeatable=True, item_label="instance", name_placeholder="work",
+            fields=[
+                SettingField("keys", "Project keys", env="PROJECT_KEYS", placeholder="SYN,DEVOPS", uppercase=True),
+                SettingField("server", "Server URL", kind="url", placeholder="https://your-company.atlassian.net"),
+                SettingField("email", "Login email", kind="email", env="USER_EMAIL"),
+                SettingField("token", "API token", kind="secret", env="API_TOKEN"),
+            ],
+        )
+
+    @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Optional["JiraConnector"]:
+        items = cls.load_settings(env)
+        if not items:
+            return None
         instances = {}
-        for name in _instance_names(env):
-            prefix = f"JIRA_{name.upper()}_"
-            server = env.get(f"{prefix}SERVER")
-            email = env.get(f"{prefix}USER_EMAIL")
-            token = env.get(f"{prefix}API_TOKEN")
-            keys = [k.strip().upper() for k in (env.get(f"{prefix}PROJECT_KEYS") or "").split(",") if k.strip()]
-            if not all([server, email, token, keys]):
-                raise SynkError(f"Missing configuration for JIRA instance '{name}'. Check your .env file.")
-            instances[name] = {"name": name, "server": server, "email": email, "token": token, "keys": keys}
-        return cls(instances) if instances else None
+        for item in items:
+            keys = [k.strip() for k in item["keys"].split(",") if k.strip()]
+            instances[item["name"]] = {**item, "keys": keys}
+        return cls(instances)
 
     def connect(self) -> List[str]:
         messages = []
@@ -91,43 +98,6 @@ class JiraConnector(Connector):
 
     def detail(self) -> str:
         return f"JIRA: {', '.join(sorted(self.instances))}"
-
-    @classmethod
-    def read_settings(cls, env: Mapping[str, str]) -> List[Dict[str, Any]]:
-        get = lambda k: env.get(k) or ""  # noqa: E731
-        return [{
-            "name": name,
-            "server": get(f"JIRA_{name.upper()}_SERVER"),
-            "email": get(f"JIRA_{name.upper()}_USER_EMAIL"),
-            "token_set": bool(get(f"JIRA_{name.upper()}_API_TOKEN")),
-            "keys": get(f"JIRA_{name.upper()}_PROJECT_KEYS"),
-        } for name in _instance_names(env)]
-
-    @classmethod
-    def settings_updates(cls, data: Any, current: Mapping[str, str]) -> Dict[str, str]:
-        updates: Dict[str, str] = {}
-        names: List[str] = []
-        for instance in data or []:
-            name = INSTANCE_NAME_RE.sub("", str(instance.get("name") or "")).strip()
-            if not name:
-                raise ValueError("Every JIRA instance needs a short name (letters, digits, _).")
-            if name.upper() in (n.upper() for n in names):
-                raise ValueError(f"Duplicate JIRA instance name '{name}'.")
-            names.append(name)
-            prefix = f"JIRA_{name.upper()}_"
-            for field_name, key in (("server", "SERVER"), ("email", "USER_EMAIL")):
-                value = str(instance.get(field_name) or "").strip()
-                if not value:
-                    raise ValueError(f"JIRA '{name}': {field_name} is required.")
-                updates[prefix + key] = value
-            updates[prefix + "PROJECT_KEYS"] = str(instance.get("keys") or "").strip().upper()
-            token = str(instance.get("token") or "").strip()
-            if token:
-                updates[prefix + "API_TOKEN"] = token
-            elif not current.get(prefix + "API_TOKEN"):
-                raise ValueError(f"JIRA '{name}': API token is required.")
-        updates["JIRA_INSTANCES"] = ",".join(names)
-        return updates
 
     # -- per entry ---------------------------------------------------------------
 

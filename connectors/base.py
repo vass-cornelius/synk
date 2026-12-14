@@ -8,11 +8,52 @@ connector.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, asdict
 from datetime import date
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from errors import SynkError
+
+
+@dataclass
+class SettingField:
+    """One setting of a connector, e.g. a server URL or an API token. Stored in .env (see Connector.env_key)."""
+    name: str
+    label: str
+    kind: str = "text"                    # text | url | email | secret (never sent back to the form)
+    env: str = ""                         # the .env name part; defaults to the name in capitals
+    placeholder: str = ""
+    required: bool = True
+    uppercase: bool = False
+    hint: str = ""
+
+    @property
+    def env_name(self) -> str:
+        return self.env or self.name.upper()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {k: v for k, v in asdict(self).items() if k != "env"}
+
+
+@dataclass
+class SettingsForm:
+    """
+    How a connector is set up, for the settings form. A repeatable form holds several named sets, e.g. one
+    per JIRA instance: each has a name (letters, digits, _) besides the fields.
+    """
+    fields: List[SettingField]
+    description: str = ""
+    repeatable: bool = False
+    item_label: str = "instance"          # "Add instance", "Remove instance"
+    name_placeholder: str = "work"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {**asdict(self), "fields": [f.to_dict() for f in self.fields]}
+
+
+SECRET_KINDS = {"secret"}
+ITEM_NAME_RE = re.compile(r"[^A-Za-z0-9_]")
 
 
 @dataclass
@@ -103,15 +144,130 @@ class Connector:
         """A line with more detail for the connection status, e.g. "JIRA: work, client"."""
         return self.name
 
+    # -- settings ------------------------------------------------------------------
+    #
+    # A connector declares its settings with settings_form(). The base class stores them in .env:
+    #   single:     <ID>_<FIELD>                    e.g. VERTEC_API_TOKEN
+    #   repeatable: <ID>_INSTANCES="a,b" and <ID>_<NAME>_<FIELD>   e.g. JIRA_WORK_API_TOKEN
+    # load_settings() reads them back for from_env(); read_settings() and settings_updates() serve the
+    # settings form. Secrets never leave .env: the form only learns whether one is set.
+
     @classmethod
-    def read_settings(cls, env: Mapping[str, str]) -> Any:
-        """The connector's settings for the settings form, without secrets."""
+    def settings_form(cls) -> Optional[SettingsForm]:
+        """The connector's settings, or None if it has none."""
         return None
 
     @classmethod
+    def env_key(cls, setting: SettingField, item: Optional[str] = None) -> str:
+        middle = f"{item.upper()}_" if item else ""
+        return f"{cls.id.upper()}_{middle}{setting.env_name}"
+
+    @classmethod
+    def instances_key(cls) -> str:
+        return f"{cls.id.upper()}_INSTANCES"
+
+    @classmethod
+    def _item_names(cls, env: Mapping[str, str]) -> List[str]:
+        return [n.strip() for n in (env.get(cls.instances_key()) or "").split(",") if n.strip()]
+
+    @classmethod
+    def _read_item(cls, env: Mapping[str, str], item: Optional[str]) -> Dict[str, str]:
+        out = {}
+        for setting in cls.settings_form().fields:
+            value = (env.get(cls.env_key(setting, item)) or "").strip()
+            out[setting.name] = value.upper() if setting.uppercase else value
+        return out
+
+    @classmethod
+    def load_settings(cls, env: Mapping[str, str]) -> Any:
+        """
+        The settings from env, secrets included: a list of dicts (with "name") for a repeatable form, else a
+        dict, or None if nothing is set up. Raises SynkError if a required setting is missing.
+        """
+        form = cls.settings_form()
+        if form is None:
+            return None
+        if form.repeatable:
+            items = []
+            for name in cls._item_names(env):
+                values = cls._read_item(env, name)
+                if any(not values[f.name] for f in form.fields if f.required):
+                    raise SynkError(f"Missing configuration for {cls.name} {form.item_label} '{name}'. Check your .env file.")
+                items.append({"name": name, **values})
+            return items or None
+        values = cls._read_item(env, None)
+        if not any(values.values()):
+            return None
+        missing = [f.label for f in form.fields if f.required and not values[f.name]]
+        if missing:
+            raise SynkError(f"Missing configuration for {cls.name}: {', '.join(missing)}. Check your .env file.")
+        return values
+
+    @classmethod
+    def read_settings(cls, env: Mapping[str, str]) -> Any:
+        """The settings for the form: like load_settings, but each secret is replaced by "<name>_set": bool."""
+        form = cls.settings_form()
+        if form is None:
+            return None
+
+        def masked(item: Optional[str]) -> Dict[str, Any]:
+            out: Dict[str, Any] = {}
+            for setting in form.fields:
+                value = (env.get(cls.env_key(setting, item)) or "").strip()
+                if setting.kind in SECRET_KINDS:
+                    out[f"{setting.name}_set"] = bool(value)
+                else:
+                    out[setting.name] = value
+            return out
+
+        if form.repeatable:
+            return [{"name": name, **masked(name)} for name in cls._item_names(env)]
+        return masked(None)
+
+    @classmethod
     def settings_updates(cls, data: Any, current: Mapping[str, str]) -> Dict[str, str]:
-        """The .env updates for settings sent by the form. Raises ValueError with a message for the user."""
-        return {}
+        """
+        The .env updates for what the form sent. An empty secret keeps the saved one. A single form left
+        completely empty means "not set up". Raises ValueError with a message for the user.
+        """
+        form = cls.settings_form()
+        if form is None:
+            return {}
+
+        def item_updates(values: Mapping[str, Any], item: Optional[str], who: str) -> Dict[str, str]:
+            updates = {}
+            for setting in form.fields:
+                key = cls.env_key(setting, item)
+                value = str(values.get(setting.name) or "").strip()
+                if setting.uppercase:
+                    value = value.upper()
+                if setting.kind in SECRET_KINDS and not value:
+                    if setting.required and not current.get(key):
+                        raise ValueError(f"{who}: {setting.label} is required.")
+                    continue  # keep the saved secret
+                if setting.required and not value:
+                    raise ValueError(f"{who}: {setting.label} is required.")
+                updates[key] = value
+            return updates
+
+        if not form.repeatable:
+            values = data or {}
+            if not any(str(v or "").strip() for v in values.values()):
+                return {cls.env_key(f): "" for f in form.fields if f.kind not in SECRET_KINDS}
+            return item_updates(values, None, cls.name)
+
+        updates: Dict[str, str] = {}
+        names: List[str] = []
+        for values in data or []:
+            name = ITEM_NAME_RE.sub("", str(values.get("name") or "")).strip()
+            if not name:
+                raise ValueError(f"Every {cls.name} {form.item_label} needs a short name (letters, digits, _).")
+            if name.upper() in (n.upper() for n in names):
+                raise ValueError(f"Duplicate {cls.name} {form.item_label} name '{name}'.")
+            names.append(name)
+            updates.update(item_updates(values, name, f"{cls.name} '{name}'"))
+        updates[cls.instances_key()] = ",".join(names)
+        return updates
 
     # -- per entry ---------------------------------------------------------------
 

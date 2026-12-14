@@ -181,16 +181,8 @@
           </div>
         </div>
 
-        <div class="panel">
-          <div class="panel-row">
-            <div>
-              <h2>JIRA</h2>
-              <p class="muted small">Each instance logs work for the project keys you list. Tokens: id.atlassian.com → Security → API tokens.</p>
-            </div>
-            <button type="button" class="btn ghost" id="add-jira">Add instance</button>
-          </div>
-          <div id="jira-instances"></div>
-        </div>
+        <!-- One panel per connector (JIRA, …), rendered by app.js from the form each connector declares. -->
+        <div id="connector-settings"></div>
 
         <div class="panel">
           <h2>Defaults</h2>
@@ -280,36 +272,6 @@
       </div>
     </section>
   </main>
-
-  <template id="jira-instance-tpl">
-    <div class="jira-instance">
-      <div class="grid-2">
-        <div class="field">
-          <label>Name</label>
-          <input data-k="name" placeholder="work" spellcheck="false">
-        </div>
-        <div class="field">
-          <label>Project keys</label>
-          <input data-k="keys" placeholder="SYN,DEVOPS" spellcheck="false">
-        </div>
-        <div class="field">
-          <label>Server URL</label>
-          <input data-k="server" placeholder="https://your-company.atlassian.net" spellcheck="false">
-        </div>
-        <div class="field">
-          <label>Login email</label>
-          <input data-k="email" type="email" spellcheck="false">
-        </div>
-        <div class="field">
-          <label>API token</label>
-          <input data-k="token" type="password" spellcheck="false">
-        </div>
-        <div class="field align-end">
-          <button type="button" class="btn ghost danger" data-remove>Remove instance</button>
-        </div>
-      </div>
-    </div>
-  </template>
 
   <div class="toasts" id="toasts" aria-live="polite"></div>
   <script src="app.js"></script>

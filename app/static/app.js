@@ -21,6 +21,7 @@ const state = {
   checked: {},        // connector fields: key ("jira.jira_key") -> { value, label } once the value was looked up
   options: {},        // connector fields: key@project -> values to pick from (e.g. recent JIRA tickets)
   fieldsSig: null,    // which connector fields the form shows, to re-render them only when that changes
+  connectorSettings: null,  // settings view: each connector's form and values, as /api/settings gave them
   preview: null,
   startAuto: true,
   saving: false,
@@ -1266,16 +1267,79 @@ function renderWeek() {
 
 /* ---------------- settings ---------------- */
 
-function addJiraInstance(data = {}) {
-  const node = $('#jira-instance-tpl').content.firstElementChild.cloneNode(true);
-  for (const input of $$('[data-k]', node)) {
-    const k = input.dataset.k;
-    if (k === 'token') input.placeholder = data.token_set ? '•••••••• saved — leave blank to keep' : 'API token';
-    else input.value = data[k] || '';
-    if (k === 'name' && data.name) input.dataset.original = data.name;
+// Each connector declares its settings form (see connectors/base.py: SettingsForm); this renders it.
+// A repeatable form (e.g. JIRA) holds several named items, e.g. one per instance.
+
+const SECRET_SAVED = '•••••••• saved — leave blank to keep';
+
+function settingInput(f, value, idPrefix) {
+  const id = `${idPrefix}-${f.name}`;
+  const type = { secret: 'password', email: 'email', url: 'url' }[f.kind] || 'text';
+  const secret = f.kind === 'secret';
+  const placeholder = secret && value && value[`${f.name}_set`] ? SECRET_SAVED : (f.placeholder || (secret ? f.label : ''));
+  return `<div class="field">
+      <label for="${id}">${esc(f.label)}${f.required ? '' : ' <span class="optional">optional</span>'}</label>
+      <input id="${id}" data-k="${esc(f.name)}" type="${type}" spellcheck="false" autocomplete="off"
+        placeholder="${esc(placeholder)}" value="${secret ? '' : esc((value || {})[f.name] || '')}">
+      ${f.hint ? `<div class="hint">${esc(f.hint)}</div>` : ''}
+    </div>`;
+}
+
+function settingItem(c, item = {}) {
+  const form = c.form;
+  settingItem.n = (settingItem.n || 0) + 1;
+  const uid = `s-${c.id}-${settingItem.n}`;
+  const name = form.repeatable ? `<div class="field">
+      <label for="${uid}-name">Name</label>
+      <input id="${uid}-name" data-k="name" spellcheck="false" placeholder="${esc(form.name_placeholder)}" value="${esc(item.name || '')}">
+    </div>` : '';
+  const drop = form.repeatable ? `<div class="field align-end">
+      <button type="button" class="btn ghost danger" data-drop-item>Remove ${esc(form.item_label)}</button></div>` : '';
+  return `<div class="c-setting-item"><div class="grid-2">${name}${form.fields.map(f => settingInput(f, item, uid)).join('')}${drop}</div></div>`;
+}
+
+function renderConnectorSettings(list) {
+  state.connectorSettings = list;
+  $('#connector-settings').innerHTML = list.map(c => `<div class="panel" data-connector="${esc(c.id)}">
+      <div class="panel-row">
+        <div>
+          <h2>${esc(c.name)}</h2>
+          ${c.form.description ? `<p class="muted small">${esc(c.form.description)}</p>` : ''}
+        </div>
+        ${c.form.repeatable ? `<button type="button" class="btn ghost" data-add-item>Add ${esc(c.form.item_label)}</button>` : ''}
+      </div>
+      <div class="c-setting-items">${c.form.repeatable ? (c.value || []).map(i => settingItem(c, i)).join('') : settingItem(c, c.value || {})}</div>
+    </div>`).join('');
+}
+
+/** What the connector panels hold: { connectorId: [items] (repeatable) or {values} }. */
+function readConnectorSettings() {
+  const out = {};
+  for (const c of state.connectorSettings || []) {
+    const panel = $$('#connector-settings [data-connector]').find(p => p.dataset.connector === c.id);
+    if (!panel) continue;
+    const items = $$('.c-setting-item', panel).map(node => {
+      const o = {};
+      for (const input of $$('[data-k]', node)) o[input.dataset.k] = input.value.trim();
+      return o;
+    });
+    out[c.id] = c.form.repeatable ? items : (items[0] || {});
   }
-  $('[data-remove]', node).addEventListener('click', () => node.remove());
-  $('#jira-instances').appendChild(node);
+  return out;
+}
+
+function wireConnectorSettings() {
+  $('#connector-settings').addEventListener('click', e => {
+    const panel = e.target.closest('[data-connector]');
+    if (!panel) return;
+    const drop = e.target.closest('[data-drop-item]');
+    if (drop) { drop.closest('.c-setting-item').remove(); return; }
+    if (e.target.closest('[data-add-item]')) {
+      const c = state.connectorSettings.find(x => x.id === panel.dataset.connector);
+      $('.c-setting-items', panel).insertAdjacentHTML('beforeend', settingItem(c));
+      $('.c-setting-items .c-setting-item:last-child input', panel).focus();
+    }
+  });
 }
 
 async function loadSettings() {
@@ -1285,8 +1349,7 @@ async function loadSettings() {
     $('#s-moco-subdomain').value = s.moco_subdomain;
     $('#s-moco-key').value = '';
     $('#s-moco-key').placeholder = s.moco_api_key_set ? '•••••••• saved — leave blank to keep' : 'Your Moco API key';
-    $('#jira-instances').innerHTML = '';
-    s.jira.forEach(addJiraInstance);
+    renderConnectorSettings(s.connectors || []);
     $('#s-default-task').value = s.default_task_name;
     $('#s-task-filter').value = s.task_filter_regex;
     $('#s-hide-unplanned').checked = !!s.hide_unplanned_projects;
@@ -1305,15 +1368,10 @@ async function loadSettings() {
 
 async function saveSettings(ev) {
   ev.preventDefault();
-  const jira = $$('.jira-instance').map(node => {
-    const o = {};
-    for (const input of $$('[data-k]', node)) o[input.dataset.k] = input.value.trim();
-    return o;
-  });
   const body = {
     moco_subdomain: $('#s-moco-subdomain').value.trim(),
     moco_api_key: $('#s-moco-key').value.trim(),
-    jira,
+    connectors: readConnectorSettings(),
     default_task_name: $('#s-default-task').value.trim(),
     task_filter_regex: $('#s-task-filter').value.trim(),
     hide_unplanned_projects: $('#s-hide-unplanned').checked,
@@ -1461,7 +1519,7 @@ function bind() {
   $('#cancel-edit').addEventListener('click', endEdit);
   $('#delete-btn').addEventListener('click', deleteEntry);
   $('#settings-form').addEventListener('submit', saveSettings);
-  $('#add-jira').addEventListener('click', () => addJiraInstance());
+  wireConnectorSettings();
   $('#r-enabled').addEventListener('change', e => updateReminder({ enabled: e.target.checked }));
   $('#r-threshold').addEventListener('change', e => updateReminder({ threshold_minutes: e.target.value }));
   $('#r-test').addEventListener('click', async () => {

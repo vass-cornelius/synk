@@ -396,7 +396,11 @@ def test_get_settings_masks_secrets(service):
     s = service.get_settings()
     assert s["moco_api_key_set"] is True
     assert "secret-key" not in json.dumps(s) and "jira-secret" not in json.dumps(s)
-    assert s["jira"][0]["name"] == "work" and s["jira"][0]["token_set"] is True
+    jira = next(c for c in s["connectors"] if c["id"] == "jira")
+    assert jira["value"] == [{"name": "work", "keys": "PROJ", "server": "https://acme.atlassian.net",
+                              "email": "me@acme.test", "token_set": True}]
+    assert jira["form"]["repeatable"] is True
+    assert [f["name"] for f in jira["form"]["fields"]] == ["keys", "server", "email", "token"]
 
 
 def test_save_settings_keeps_secrets_comments_and_unknown_keys(service, monkeypatch):
@@ -405,8 +409,8 @@ def test_save_settings_keeps_secrets_comments_and_unknown_keys(service, monkeypa
     rules = '{"ACME / Website": {"max": 60}}'
     service.save_settings({
         "moco_subdomain": "acme2", "moco_api_key": "",
-        "jira": [{"name": "work", "server": "https://acme.atlassian.net", "email": "me@acme.test",
-                  "token": "", "keys": "proj,ops"}],
+        "connectors": {"jira": [{"name": "work", "server": "https://acme.atlassian.net", "email": "me@acme.test",
+                                 "token": "", "keys": "proj,ops"}]},
         "default_task_name": r"^CH:\s*Main", "task_filter_regex": "", "min_duration_minutes": "15",
         "max_duration_minutes": "", "duration_rounding_increment": "0,25", "project_duration_rules": rules,
         "hide_unplanned_projects": True, "warn_over_plan": False,
@@ -443,11 +447,19 @@ def test_planning_settings_default_to_on(service):
     ({"default_task_name": "(["}, "valid regex"),
     ({"min_duration_minutes": "abc"}, "whole number"),
     ({"project_duration_rules": "[1]"}, "JSON object"),
-    ({"jira": [{"name": "new", "server": "https://x", "email": "a@b", "token": "", "keys": "X"}]}, "API token"),
+    ({"connectors": {"jira": [{"name": "new", "server": "https://x", "email": "a@b", "token": "", "keys": "X"}]}},
+     "JIRA 'new': API token is required"),
+    ({"connectors": {"jira": [{"name": "w", "server": "", "email": "a@b", "token": "t", "keys": "X"}]}},
+     "JIRA 'w': Server URL is required"),
+    ({"connectors": {"jira": [{"name": "!!", "server": "https://x", "email": "a@b", "token": "t", "keys": "X"}]}},
+     "needs a short name"),
+    ({"connectors": {"jira": [{"name": "a", "server": "https://x", "email": "a@b", "token": "t", "keys": "X"},
+                              {"name": "A", "server": "https://x", "email": "a@b", "token": "t", "keys": "X"}]}},
+     "Duplicate JIRA instance name"),
 ])
 def test_save_settings_validation(service, patch, message):
     service.env_path.write_text(ENV_SAMPLE)
-    data = {"moco_subdomain": "acme", "moco_api_key": "", "jira": []}
+    data = {"moco_subdomain": "acme", "moco_api_key": "", "connectors": {"jira": []}}
     data.update(patch)
     with pytest.raises(svc.ApiError, match=message):
         service.save_settings(data)

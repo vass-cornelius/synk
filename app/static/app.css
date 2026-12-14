@@ -493,7 +493,7 @@ input.invalid { border-color: var(--danger); }
 .settings .panel > .grid-2, .settings .panel > .grid-3, .settings .panel > .field { margin-top: 14px; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
 .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 16px; }
-.jira-instance { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 14px; }
+.c-setting-item { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 14px; }
 .settings-actions { display: flex; justify-content: flex-end; align-items: center; gap: 14px; }
 .reminder-panel { margin-top: 16px; display: flex; flex-direction: column; gap: 14px; }
 
