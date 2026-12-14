@@ -465,6 +465,78 @@ def test_save_settings_validation(service, patch, message):
         service.save_settings(data)
 
 
+
+def _settings(service, connectors_sent):
+    """Saves settings as the form would, with only the connector panels in connectors_sent."""
+    data = {"moco_subdomain": "acme", "moco_api_key": ""}
+    if connectors_sent is not None:
+        data["connectors"] = connectors_sent
+    service.save_settings(data)
+    return dotenv_values(service.env_path)
+
+
+WORK = {"name": "work", "server": "https://acme.atlassian.net", "email": "me@acme.test", "token": "", "keys": "PROJ"}
+
+
+def test_settings_list_which_connectors_are_set_up(service):
+    service.env_path.write_text(ENV_SAMPLE)
+    assert next(c for c in service.get_settings()["connectors"] if c["id"] == "jira")["configured"] is True
+    service.env_path.write_text('MOCO_SUBDOMAIN="acme"\nMOCO_API_KEY="k"\n')
+    assert next(c for c in service.get_settings()["connectors"] if c["id"] == "jira")["configured"] is False
+
+
+def test_removing_a_connector_deletes_its_settings_and_tokens(service, monkeypatch):
+    service.env_path.write_text(ENV_SAMPLE)
+    monkeypatch.setattr(service, "connect", lambda: {"connected": True})
+    values = _settings(service, {})
+    assert not [k for k in values if k.startswith("JIRA_")]
+    assert values["MOCO_API_KEY"] == "secret-key" and values["DEBUG_BUDGET"] == "1"
+    assert "jira-secret" not in service.env_path.read_text()
+
+
+def test_keeping_a_connector_keeps_its_token_and_drops_removed_instances(service, monkeypatch):
+    service.env_path.write_text(ENV_SAMPLE.replace('JIRA_INSTANCES="work"', 'JIRA_INSTANCES="work,old"')
+                                + 'JIRA_OLD_SERVER="https://old"\nJIRA_OLD_USER_EMAIL="a@b"\n'
+                                'JIRA_OLD_API_TOKEN="old-secret"\nJIRA_OLD_PROJECT_KEYS="OLD"\n')
+    monkeypatch.setattr(service, "connect", lambda: {"connected": True})
+    values = _settings(service, {"jira": [WORK]})
+    assert values["JIRA_INSTANCES"] == "work" and values["JIRA_WORK_API_TOKEN"] == "jira-secret"
+    assert not [k for k in values if k.startswith("JIRA_OLD_")]
+
+
+def test_settings_without_connectors_leave_them_alone(service, monkeypatch):
+    service.env_path.write_text(ENV_SAMPLE)
+    monkeypatch.setattr(service, "connect", lambda: {"connected": True})
+    values = _settings(service, None)
+    assert values["JIRA_WORK_API_TOKEN"] == "jira-secret" and values["JIRA_INSTANCES"] == "work"
+
+
+def test_a_single_connector_left_empty_is_removed(service, monkeypatch):
+    from connectors.base import Connector, SettingField, SettingsForm
+
+    class Single(Connector):
+        id, name = "single", "Single"
+
+        @classmethod
+        def settings_form(cls):
+            return SettingsForm(fields=[SettingField("url", "Server URL"), SettingField("token", "Token", kind="secret")])
+
+    monkeypatch.setattr(svc.connectors, "CONNECTORS", [*svc.connectors.CONNECTORS, Single])
+    monkeypatch.setattr(service, "connect", lambda: {"connected": True})
+    service.env_path.write_text(ENV_SAMPLE + 'SINGLE_URL="https://s"\nSINGLE_TOKEN="s-secret"\n')
+    assert next(c for c in service.get_settings()["connectors"] if c["id"] == "single")["configured"] is True
+    values = _settings(service, {"jira": [WORK], "single": {"url": "", "token": ""}})
+    assert "SINGLE_URL" not in values and "SINGLE_TOKEN" not in values
+    assert values["JIRA_WORK_API_TOKEN"] == "jira-secret"
+
+
+def test_write_env_updates_removes_keys(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text('# keep me\nA="1"\nB="2"\nC="3"\n')
+    svc.write_env_updates(path, {"A": "x"}, remove=["B", "A", "MISSING"])
+    assert path.read_text() == '# keep me\nA="x"\nC="3"\n'
+
+
 # --- reminder ------------------------------------------------------------------
 
 def test_reminder_notifies_once_per_threshold(service, tmp_path):

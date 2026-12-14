@@ -84,6 +84,19 @@ CONNECTORS = [JiraConnector, ExampleConnector]
 That's it: the settings view shows an "Example" panel, the entry form shows "Example phase" for the projects
 it applies to, and the terminal tool asks for it after the task.
 
+## How users choose their connectors
+
+A connector is in use when it is set up, and only then. Synk connects only the connectors whose settings
+are in `.env` (`is_configured()`), so someone who only needs JIRA sees only JIRA: in the entry form, in the
+terminal tool and in the connection status.
+
+In the app's settings, only connectors in use have a panel. The others are offered under "Add a connector".
+"Remove" on a panel deletes the connector's settings from `.env` on save, tokens included. A single (not
+repeatable) form left empty counts as removed too.
+
+Within a connector in use, `applies_to(project)` decides per Moco project whether its fields are shown, and an
+optional field left empty skips the entry for that system.
+
 ## Settings
 
 `settings_form()` returns a `SettingsForm` of `SettingField`s. The base class does the rest:

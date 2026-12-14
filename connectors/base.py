@@ -204,6 +204,28 @@ class Connector:
         return values
 
     @classmethod
+    def settings_keys(cls, env: Mapping[str, str]) -> List[str]:
+        """The .env keys of this connector's settings that are in env: what removing the connector deletes."""
+        form = cls.settings_form()
+        if form is None:
+            return []
+        if form.repeatable:
+            keys = [cls.instances_key()] + [cls.env_key(f, name) for name in cls._item_names(env) for f in form.fields]
+        else:
+            keys = [cls.env_key(f) for f in form.fields]
+        return [k for k in keys if k in env]
+
+    @classmethod
+    def is_configured(cls, env: Mapping[str, str]) -> bool:
+        """Whether the connector is set up in env, i.e. in use. Only set-up connectors are connected and shown."""
+        form = cls.settings_form()
+        if form is None:
+            return False
+        if form.repeatable:
+            return bool(cls._item_names(env))
+        return any((env.get(cls.env_key(f)) or "").strip() for f in form.fields)
+
+    @classmethod
     def read_settings(cls, env: Mapping[str, str]) -> Any:
         """The settings for the form: like load_settings, but each secret is replaced by "<name>_set": bool."""
         form = cls.settings_form()
@@ -225,10 +247,19 @@ class Connector:
         return masked(None)
 
     @classmethod
+    def form_is_empty(cls, data: Any) -> bool:
+        """Whether the form was sent without any value: the user doesn't use this connector."""
+        form = cls.settings_form()
+        if form is None or form.repeatable:
+            return not data
+        return not any(str(v or "").strip() for v in (data or {}).values())
+
+    @classmethod
     def settings_updates(cls, data: Any, current: Mapping[str, str]) -> Dict[str, str]:
         """
-        The .env updates for what the form sent. An empty secret keeps the saved one. A single form left
-        completely empty means "not set up". Raises ValueError with a message for the user.
+        The .env updates for what the form sent. An empty secret keeps the saved one. A form left empty
+        (form_is_empty) gives no updates: the caller removes the connector's keys (settings_keys).
+        Raises ValueError with a message for the user.
         """
         form = cls.settings_form()
         if form is None:
@@ -250,11 +281,10 @@ class Connector:
                 updates[key] = value
             return updates
 
+        if cls.form_is_empty(data):
+            return {}
         if not form.repeatable:
-            values = data or {}
-            if not any(str(v or "").strip() for v in values.values()):
-                return {cls.env_key(f): "" for f in form.fields if f.kind not in SECRET_KINDS}
-            return item_updates(values, None, cls.name)
+            return item_updates(data, None, cls.name)
 
         updates: Dict[str, str] = {}
         names: List[str] = []

@@ -19,7 +19,7 @@ import time
 import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
@@ -158,8 +158,9 @@ def quote_env_value(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def write_env_updates(path: Path, updates: Dict[str, str], backup_dir: Optional[Path] = None) -> None:
-    """Updates KEY=value lines in place, keeping comments, order and unknown keys."""
+def write_env_updates(path: Path, updates: Dict[str, str], backup_dir: Optional[Path] = None,
+                      remove: Iterable[str] = ()) -> None:
+    """Updates KEY=value lines in place, keeping comments, order and unknown keys; drops the keys in remove."""
     lines: List[str] = []
     if path.exists():
         lines = path.read_text().splitlines()
@@ -170,9 +171,12 @@ def write_env_updates(path: Path, updates: Dict[str, str], backup_dir: Optional[
             os.chmod(backup, 0o600)
 
     remaining = dict(updates)
+    dropped = set(remove) - set(updates)
     out: List[str] = []
     for line in lines:
         match = _ENV_LINE_RE.match(line)
+        if match and match.group(1) in dropped:
+            continue
         if match and match.group(1) in remaining:
             key = match.group(1)
             out.append(f"{key}={quote_env_value(remaining.pop(key))}")
@@ -658,8 +662,9 @@ class SynkService:
             "moco_subdomain": get("MOCO_SUBDOMAIN"),
             "moco_api_key_set": bool(get("MOCO_API_KEY")),
             # Each connector's settings form and values (secrets only as "<field>_set"), for the form to render.
+            # Only set-up connectors get a panel; the others are offered under "Add connector".
             "connectors": [{"id": cls.id, "name": cls.name, "form": cls.settings_form().to_dict(),
-                            "value": cls.read_settings(values)}
+                            "value": cls.read_settings(values), "configured": cls.is_configured(values)}
                            for cls in connectors.CONNECTORS if cls.settings_form()],
             "default_task_name": get("DEFAULT_TASK_NAME"),
             "task_filter_regex": get("TASK_FILTER_REGEX"),
@@ -670,6 +675,30 @@ class SynkService:
             "duration_rounding_increment": get("DURATION_ROUNDING_INCREMENT"),
             "project_duration_rules": get("PROJECT_DURATION_RULES"),
         }
+
+    @staticmethod
+    def _connector_settings(sent: Optional[Dict[str, Any]], current: Dict[str, Any],
+                            updates: Dict[str, str]) -> set:
+        """
+        Adds the connectors' .env updates to updates and returns the keys to delete. sent holds the settings
+        of the connectors in use, by id; a connector missing from it was removed, and its settings (tokens
+        included) are deleted. So are those of removed instances. Without sent, connectors are left as they are.
+        """
+        removed: set = set()
+        if sent is None:
+            return removed
+        for cls in connectors.CONNECTORS:
+            if cls.id not in sent or cls.form_is_empty(sent[cls.id]):  # removed, or left empty
+                removed.update(cls.settings_keys(current))
+                continue
+            try:
+                own = cls.settings_updates(sent[cls.id], current)
+            except ValueError as e:
+                raise ApiError(str(e))
+            after = {**current, **own}
+            updates.update(own)
+            removed.update(set(cls.settings_keys(current)) - set(cls.settings_keys(after)))
+        return removed
 
     def save_settings(self, data: Dict[str, Any]) -> Dict[str, Any]:
         current = dotenv_values(self.env_path) if self.env_path.exists() else {}
@@ -686,11 +715,7 @@ class SynkService:
         elif not current.get("MOCO_API_KEY"):
             raise ApiError("Moco API key is required.")
 
-        for cls in connectors.CONNECTORS:
-            try:
-                updates.update(cls.settings_updates((data.get("connectors") or {}).get(cls.id), current))
-            except ValueError as e:
-                raise ApiError(str(e))
+        removed = self._connector_settings(data.get("connectors"), current, updates)
 
         for field, key in (("default_task_name", "DEFAULT_TASK_NAME"), ("task_filter_regex", "TASK_FILTER_REGEX")):
             value = text(field)
@@ -730,7 +755,7 @@ class SynkService:
             rules = json.dumps(parsed, ensure_ascii=False)
         updates["PROJECT_DURATION_RULES"] = rules
 
-        write_env_updates(self.env_path, updates, backup_dir=self.state_dir)
+        write_env_updates(self.env_path, updates, backup_dir=self.state_dir, remove=removed)
         return self.connect()
 
 

@@ -67,7 +67,12 @@ Jira-Instanzen). Die Basisklasse speichert sie in `.env`:
 - mehrfach: `<ID>_INSTANCES="a,b"` und `<ID>_<NAME>_<FELD>`, z.B. `JIRA_WORK_API_TOKEN`
 
 Sie prüft Pflichtfelder und schickt Geheimnisse nie ans Formular. Die App rendert pro Connector ein Panel aus
-der Deklaration. Zugangsdaten liegen damit weiter in `.env`. Für Passwörter wie das der SBB-API wäre der
+der Deklaration.
+
+**Welche Connectors genutzt werden, entscheidet die Einrichtung:** Aktiv ist genau, was in `.env` eingerichtet
+ist (`is_configured`). Die Einstellungen zeigen nur diese Connectors; die übrigen stehen unter „Add a
+connector“. „Remove“ löscht beim Speichern alle Einträge des Connectors in `.env` (`settings_keys`), Tokens
+eingeschlossen, ebenso die Einträge entfernter Instanzen. Wer nur Jira braucht, sieht nur Jira. Zugangsdaten liegen damit weiter in `.env`. Für Passwörter wie das der SBB-API wäre der
 macOS-Schlüsselbund besser (siehe [Offene Fragen](#offene-fragen)).
 
 ### 3. Zuordnung pro Projekt (geplant)

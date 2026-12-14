@@ -181,8 +181,12 @@
           </div>
         </div>
 
-        <!-- One panel per connector (JIRA, …), rendered by app.js from the form each connector declares. -->
-        <div id="connector-settings"></div>
+        <!-- One panel per connector in use (JIRA, …), rendered by app.js from the form each connector declares,
+             and "Add a connector" for the others. -->
+        <div id="connector-settings">
+          <div id="connector-panels"></div>
+          <div class="panel" id="connector-add" hidden></div>
+        </div>
 
         <div class="panel">
           <h2>Defaults</h2>

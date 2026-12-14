@@ -600,8 +600,9 @@ def test_single_settings_keep_secret_and_allow_not_set_up():
     assert "SINGLE_TOKEN" not in _Single.settings_updates({"url": "https://w", "token": ""}, current)
     with pytest.raises(ValueError, match="Single: API token is required"):
         _Single.settings_updates({"url": "https://w", "token": ""}, {})
-    # Left empty: not set up, and load_settings says so.
-    assert _Single.settings_updates({"url": "", "token": "", "team": ""}, {}) == {"SINGLE_URL": "", "SINGLE_TEAM": ""}
+    # Left empty: not set up (the caller removes its keys), and load_settings says so.
+    assert _Single.form_is_empty({"url": "", "token": "", "team": ""}) and not _Single.form_is_empty({"url": "x"})
+    assert _Single.settings_updates({"url": "", "token": "", "team": ""}, {}) == {}
     assert _Single.load_settings({}) is None
     with pytest.raises(SynkError, match="Missing configuration for Single: API token"):
         _Single.load_settings({"SINGLE_URL": "https://v"})
@@ -613,3 +614,10 @@ def test_jira_settings_keep_their_env_names():
     assert updates == {"JIRA_WORK_SERVER": "https://w", "JIRA_WORK_USER_EMAIL": "a@b", "JIRA_WORK_API_TOKEN": "t",
                        "JIRA_WORK_PROJECT_KEYS": "PROJ, OPS", "JIRA_INSTANCES": "work"}
     assert JiraConnector.from_env(updates).instances["work"]["keys"] == ["PROJ", "OPS"]
+
+
+def test_settings_keys_and_is_configured():
+    env = {"JIRA_INSTANCES": "work", "JIRA_WORK_SERVER": "s", "JIRA_WORK_API_TOKEN": "t", "OTHER": "x"}
+    assert sorted(JiraConnector.settings_keys(env)) == ["JIRA_INSTANCES", "JIRA_WORK_API_TOKEN", "JIRA_WORK_SERVER"]
+    assert JiraConnector.is_configured(env) and not JiraConnector.is_configured({"JIRA_INSTANCES": ""})
+    assert _Single.is_configured({"SINGLE_TOKEN": "t"}) and not _Single.is_configured({"SINGLE_URL": ""})

@@ -1298,25 +1298,62 @@ function settingItem(c, item = {}) {
   return `<div class="c-setting-item"><div class="grid-2">${name}${form.fields.map(f => settingInput(f, item, uid)).join('')}${drop}</div></div>`;
 }
 
-function renderConnectorSettings(list) {
-  state.connectorSettings = list;
-  $('#connector-settings').innerHTML = list.map(c => `<div class="panel" data-connector="${esc(c.id)}">
+function connectorPanel(c, value) {
+  const items = c.form.repeatable
+    ? (value && value.length ? value : [{}]).map(i => settingItem(c, i)).join('')
+    : settingItem(c, value || {});
+  return `<div class="panel" data-connector="${esc(c.id)}">
       <div class="panel-row">
         <div>
           <h2>${esc(c.name)}</h2>
           ${c.form.description ? `<p class="muted small">${esc(c.form.description)}</p>` : ''}
         </div>
-        ${c.form.repeatable ? `<button type="button" class="btn ghost" data-add-item>Add ${esc(c.form.item_label)}</button>` : ''}
+        <div class="panel-actions">
+          ${c.form.repeatable ? `<button type="button" class="btn ghost" data-add-item>Add ${esc(c.form.item_label)}</button>` : ''}
+          <button type="button" class="btn ghost danger" data-remove-connector title="Removes ${esc(c.name)} and its saved settings, tokens included, when you save">Remove</button>
+        </div>
       </div>
-      <div class="c-setting-items">${c.form.repeatable ? (c.value || []).map(i => settingItem(c, i)).join('') : settingItem(c, c.value || {})}</div>
-    </div>`).join('');
+      <div class="c-setting-items">${items}</div>
+    </div>`;
 }
 
-/** What the connector panels hold: { connectorId: [items] (repeatable) or {values} }. */
+/** Ids of the connectors that have a panel, i.e. are (or will be, once saved) in use. */
+function shownConnectors() {
+  return $$('#connector-panels [data-connector]').map(p => p.dataset.connector);
+}
+
+/** "Add connector": offers the connectors that aren't in use; says which ones will be removed on save. */
+function renderConnectorAdd() {
+  const list = state.connectorSettings || [];
+  const shown = shownConnectors();
+  const available = list.filter(c => !shown.includes(c.id));
+  const removing = list.filter(c => c.configured && !shown.includes(c.id));
+  const host = $('#connector-add');
+  host.hidden = !available.length;
+  host.innerHTML = available.length ? `<div class="panel-row">
+      <div>
+        <h2>Add a connector</h2>
+        <p class="muted small">Book entries in another system as well. Only the connectors you add here are used.</p>
+        ${removing.length ? `<p class="hint bad">${esc(removing.map(c => c.name).join(', '))} will be removed, with its saved settings, when you save.</p>` : ''}
+      </div>
+      <div class="panel-actions">
+        <select id="connector-add-pick" aria-label="Connector to add">${available.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select>
+        <button type="button" class="btn ghost" data-add-connector>Add</button>
+      </div>
+    </div>` : '';
+}
+
+function renderConnectorSettings(list) {
+  state.connectorSettings = list;
+  $('#connector-panels').innerHTML = list.filter(c => c.configured).map(c => connectorPanel(c, c.value)).join('');
+  renderConnectorAdd();
+}
+
+/** What the connector panels hold: { connectorId: [items] (repeatable) or {values} }. Removed ones are left out. */
 function readConnectorSettings() {
   const out = {};
   for (const c of state.connectorSettings || []) {
-    const panel = $$('#connector-settings [data-connector]').find(p => p.dataset.connector === c.id);
+    const panel = $$('#connector-panels [data-connector]').find(p => p.dataset.connector === c.id);
     if (!panel) continue;
     const items = $$('.c-setting-item', panel).map(node => {
       const o = {};
@@ -1330,8 +1367,23 @@ function readConnectorSettings() {
 
 function wireConnectorSettings() {
   $('#connector-settings').addEventListener('click', e => {
+    if (e.target.closest('[data-add-connector]')) {
+      const c = state.connectorSettings.find(x => x.id === $('#connector-add-pick').value);
+      if (!c) return;
+      // A connector added back before saving gets its saved settings again.
+      $('#connector-panels').insertAdjacentHTML('beforeend', connectorPanel(c, c.configured ? c.value : null));
+      renderConnectorAdd();
+      const panel = $$('#connector-panels [data-connector]').find(p => p.dataset.connector === c.id);
+      $('input', panel).focus();
+      return;
+    }
     const panel = e.target.closest('[data-connector]');
     if (!panel) return;
+    if (e.target.closest('[data-remove-connector]')) {
+      panel.remove();
+      renderConnectorAdd();
+      return;
+    }
     const drop = e.target.closest('[data-drop-item]');
     if (drop) { drop.closest('.c-setting-item').remove(); return; }
     if (e.target.closest('[data-add-item]')) {
